@@ -3,7 +3,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![aiogram](https://img.shields.io/badge/aiogram-3.23-2CA5E0?logo=telegram&logoColor=white)](https://docs.aiogram.dev/)
 [![Tests](https://github.com/pavellukonin7-ai/LogicPulse-Workspace-Bot/actions/workflows/tests.yml/badge.svg)](https://github.com/pavellukonin7-ai/LogicPulse-Workspace-Bot/actions/workflows/tests.yml)
-[![Version](https://img.shields.io/badge/version-1.2.0--cloudru--deepseek-111827)](VERSION)
+[![Version](https://img.shields.io/badge/version-1.2.1--telegram--proxy-111827)](VERSION)
 
 Единый Telegram-бот для личных планов, командных задач, напоминаний и работы
 с AI. Проект объединяет управление задачами, AI-помощника, генератор QR-кодов
@@ -62,6 +62,7 @@ cp .env.example .env
 
 ```env
 BOT_TOKEN=your_telegram_bot_token
+# При необходимости: TELEGRAM_PROXY_URL=socks5://127.0.0.1:19050
 OPENAI_API_KEY=your_cloud_ru_api_key
 OPENAI_BASE_URL=https://foundation-models.api.cloud.ru/v1
 OPENAI_MODEL=deepseek-ai/DeepSeek-V4-Pro
@@ -81,6 +82,10 @@ python main.py
 
 Без `OPENAI_API_KEY` задачи, напоминания, QR-коды и калькулятор продолжат
 работать; недоступен будет только AI-помощник.
+
+Если VPS не может стабильно подключаться к `api.telegram.org`, укажите
+доступный SOCKS5 proxy в `TELEGRAM_PROXY_URL`. Без этой переменной бот
+подключается к Telegram напрямую.
 
 ## Установка на Ubuntu 24/7
 

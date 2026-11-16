@@ -4,10 +4,11 @@
 import asyncio
 import logging
 from aiogram import Bot, Dispatcher
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.types import BotCommand
 from aiogram.fsm.storage.memory import MemoryStorage
 
-from tg_LogicPulse_bot.config.settings import BOT_TOKEN
+from tg_LogicPulse_bot.config.settings import BOT_TOKEN, TELEGRAM_PROXY_URL
 from tg_LogicPulse_bot.database.database import db
 from tg_LogicPulse_bot.handlers.start import router as start_router
 from tg_LogicPulse_bot.handlers.menu import router as menu_router
@@ -34,7 +35,10 @@ class BotApplication:
     
     async def initialize(self):
         """Инициализация бота"""
-        self.bot = Bot(token=BOT_TOKEN)
+        session = AiohttpSession(proxy=TELEGRAM_PROXY_URL)
+        self.bot = Bot(token=BOT_TOKEN, session=session)
+        if TELEGRAM_PROXY_URL:
+            logger.info("Telegram proxy включён")
         self.dp = Dispatcher(storage=MemoryStorage())
         
         # Регистрация роутеров

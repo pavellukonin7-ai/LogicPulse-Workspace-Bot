@@ -36,6 +36,10 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN не найден в переменных окружения!")
 
+# Необязательный SOCKS/HTTP proxy для Telegram. Он особенно полезен на VPS,
+# где прямое подключение к api.telegram.org нестабильно или недоступно.
+TELEGRAM_PROXY_URL = os.getenv("TELEGRAM_PROXY_URL", "").strip() or None
+
 # AI-помощник является необязательным модулем. Без ключа бот продолжает
 # работать как обычный MVP для личных и командных задач.
 AI_API_KEY = os.getenv("OPENAI_API_KEY") or os.getenv("AI_API_KEY")
