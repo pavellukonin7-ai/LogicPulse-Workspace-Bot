@@ -9,6 +9,7 @@ from typing import Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import Path as ApiPath
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import BigInteger, Boolean, Float, Integer, String, Text, UniqueConstraint, select, update
 from sqlalchemy.exc import IntegrityError
@@ -126,6 +127,22 @@ def sync_tasks(db: Session, scope: Company):
         db.expire_all()
 
 
+class NewCompany(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=100, pattern=r"^[^\x00-\x1f\x7f]+$")
+    sla_minutes: int = Field(ge=5, le=1440, strict=True)
+    demo: bool = Field(strict=True)
+
+
+def can_create_company(user: int):
+    configured = os.getenv("LEADPULSE_OWNER_ID", "").strip()
+    return configured.isascii() and configured.isdigit() and int(configured) > 0 and user == int(configured)
+
+
+def render_company(row: Company):
+    return {field: getattr(row, field) for field in ("id", "name", "demo", "sla_minutes")}
+
+
 class NewLead(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     source_key: str = Field(min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9:_-]+$")
@@ -148,8 +165,37 @@ class ReminderResult(BaseModel):
 
 @router.get("/companies")
 def list_companies(user: int = Depends(actor), db: Session = Depends(get_db)):
-    return {"items": [{"id": c.id, "name": c.name, "demo": c.demo, "sla_minutes": c.sla_minutes}
+    return {"can_create": can_create_company(user), "items": [render_company(c)
         for c in db.scalars(select(Company).where(Company.owner_id == user).order_by(Company.id))]}
+
+
+@router.put("/companies/{company_id}")
+def create_company(payload: NewCompany, company_id: str = ApiPath(pattern=r"^p[a-f0-9]{8}$"),
+                   user: int = Depends(actor), db: Session = Depends(get_db)):
+    if not can_create_company(user):
+        raise HTTPException(403, "Company creation is not enabled for this actor")
+
+    def previous():
+        row = db.get(Company, company_id)
+        if row:
+            if row.owner_id != user or any(getattr(row, k) != v for k, v in payload.model_dump().items()):
+                raise HTTPException(409, "Company ID already used; start a new draft")
+            return {"company": render_company(row), "already_created": True}
+
+    found = previous()
+    if found:
+        return found
+    row = Company(id=company_id, owner_id=user, **payload.model_dump())
+    db.add(row)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        found = previous()
+        if found:
+            return found
+        raise HTTPException(409, "Concurrent company creation conflict")
+    return {"company": render_company(row), "already_created": False}
 
 
 @router.post("/companies/{company_id}/leads")

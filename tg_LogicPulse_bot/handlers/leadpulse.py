@@ -5,6 +5,7 @@ from html import escape
 import logging
 import os
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 from aiogram import F, Router
@@ -33,6 +34,13 @@ class LeadInput(StatesGroup):
     confirm = State()
 
 
+class CompanyInput(StatesGroup):
+    mode = State()
+    name = State()
+    sla = State()
+    confirm = State()
+
+
 async def request(method, path, user, data=None, params=None):
     try:
         token = Path(os.getenv("LEADPULSE_TOKEN_FILE", "/opt/leadpulse/secrets/token")).read_text().strip()
@@ -40,6 +48,8 @@ async def request(method, path, user, data=None, params=None):
             response = await client.request(method, BASE + path, json=data, params=params,
                 headers={"Authorization": "Bearer " + token, "X-Telegram-User-Id": str(user)})
         if response.status_code == 409:
+            if method == "PUT" and path.startswith("/companies/"):
+                raise LeadPulseError("Не удалось сохранить компанию с этим ID. Начните новый черновик: /leadpulse.")
             raise LeadPulseError("Карточка изменилась. Откройте её заново; повторная заявка не создавалась.")
         if response.status_code in (403, 404):
             raise LeadPulseError("Обращение недоступно.")
@@ -93,9 +103,14 @@ def card_keys(row):
 
 async def panel(message, user):
     data = await request("GET", "/companies", user)
+    rows = [[(("Демо · " if c["demo"] else "Пилот · ") + c["name"][:45],
+              "lp:c:" + c["id"] + ":0")] for c in data["items"]]
+    if data.get("can_create"):
+        rows.append([("Добавить компанию", "lp:company-new")])
     await message.answer("<b>LeadPulse</b>\nВыберите компанию.\n"
-        "Пока это два вымышленных демосценария. Внешним клиентам сообщения не отправляются.",
-        reply_markup=keyboard([[(c["name"], "lp:c:" + c["id"] + ":0")] for c in data["items"]]),
+        "Демо — тестовые данные; пилот — отдельный кабинет для ваших обращений. "
+        "Доступ остаётся только у владельца. Внешним клиентам сообщения не отправляются.",
+        reply_markup=keyboard(rows),
         parse_mode="HTML")
 
 
@@ -110,12 +125,40 @@ async def command(message: Message, state: FSMContext):
         await message.answer(str(exc))
 
 
-@router.message(StateFilter(LeadInput), Command("cancel"))
+@router.message(StateFilter(LeadInput, CompanyInput), Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
     if not allowed(message):
         return await deny(message)
     await state.clear()
-    await message.answer("Черновик отменён. Обращение не сохранено. /leadpulse")
+    await message.answer("Черновик отменён. Данные не сохранены. /leadpulse")
+
+
+@router.message(StateFilter(CompanyInput), ~F.text.startswith("/"))
+async def company_input(message: Message, state: FSMContext):
+    if not allowed(message):
+        return await deny(message)
+    current = await state.get_state()
+    text = (message.text or "").strip()
+    if current == CompanyInput.name.state:
+        if not text or len(text) > 100 or any(ord(c) < 32 or ord(c) == 127 for c in text):
+            return await message.answer("Название: от 1 до 100 символов в одну строку.")
+        await state.update_data(name=text)
+        await state.set_state(CompanyInput.sla)
+        await message.answer("За сколько минут нужен первый ответ? Целое число от 5 до 1440. Например: 30. /cancel")
+    elif current == CompanyInput.sla.state:
+        if not text.isascii() or not text.isdigit() or not 5 <= int(text) <= 1440:
+            return await message.answer("Введите целое число минут от 5 до 1440, например 30.")
+        await state.update_data(sla_minutes=int(text))
+        await state.set_state(CompanyInput.confirm)
+        data = await state.get_data()
+        mode = "Демо — тестовая компания" if data["demo"] else "Кабинет для пилота"
+        await message.answer(f"<b>Проверьте компанию</b>\n{escape(data['name'])}\n{mode}\n"
+            f"Первый ответ: {data['sla_minutes']} мин. от сохранения обращения.\n\n"
+            "Создаётся пустой кабинет. Сотрудники и клиенты автоматически не подключаются.",
+            parse_mode="HTML", reply_markup=keyboard([[("Создать компанию", "lp:company-save")],
+                                                     [("Отменить", "lp:home")]]))
+    else:
+        await message.answer("Выберите вариант кнопкой или начните заново: /leadpulse.")
 
 
 @router.message(StateFilter(LeadInput), ~F.text.startswith("/"))
@@ -155,7 +198,10 @@ async def preview(message, data):
 async def company_panel(message, user, company_id, offset):
     listing = await request("GET", f"/companies/{company_id}/leads", user, params={"offset": offset})
     metrics = await request("GET", f"/companies/{company_id}/metrics", user)
-    rows = [[("Добавить обращение", "lp:new:" + company_id), ("Пример", "lp:sample:" + company_id)]]
+    create_row = [("Добавить обращение", "lp:new:" + company_id)]
+    if metrics.get("demo", True):
+        create_row.append(("Пример", "lp:sample:" + company_id))
+    rows = [create_row]
     for row in listing["items"]:
         rows.append([(f"{STATUSES[row['status']]} · {row['customer'][:28]}",
                       f"lp:v:{company_id}:{row['id']}")])
@@ -174,7 +220,8 @@ async def company_panel(message, user, company_id, offset):
     elif metrics["total"]:
         hint = "На этой странице обращений нет. Вернитесь назад."
     else:
-        hint = "Пустой список — добавьте обращение или откройте пример."
+        hint = ("Пустой список — добавьте обращение или откройте пример." if metrics.get("demo", True)
+                else "Пока обращений нет — добавьте первое обращение.")
     label = "Демонстрационные данные" if metrics.get("demo", True) else "Данные пилота"
     text = (f"<b>{escape(metrics['company'])}</b>\n{label}\n"
         f"Обращений: {metrics['total']} · новых: {metrics['new']} · просрочено: {metrics['overdue']}\n"
@@ -219,6 +266,34 @@ async def callback(query: CallbackQuery, state: FSMContext):
         if action == "home":
             await state.clear()
             await panel(query.message, user)
+        elif action == "company-new":
+            access = await request("GET", "/companies", user)
+            if not access.get("can_create"):
+                return await query.message.answer("Создание компаний не настроено. Существующие компании доступны через /leadpulse.")
+            await state.clear()
+            await state.set_state(CompanyInput.mode)
+            await query.message.answer("Какую компанию добавить? Для вымышленных данных выбирайте демо.",
+                reply_markup=keyboard([[("Тестовая компания", "lp:company-mode:demo")],
+                                       [("Компания для пилота", "lp:company-mode:pilot")],
+                                       [("Отменить", "lp:home")]]))
+        elif action == "company-mode":
+            if await state.get_state() != CompanyInput.mode.state or parts[2] not in ("demo", "pilot"):
+                return await query.message.answer("Черновик устарел. Начните заново: /leadpulse.")
+            # Short IDs keep every Telegram callback within its 64-byte limit.
+            await state.update_data(company_id="p" + uuid4().hex[:8], demo=parts[2] == "demo")
+            await state.set_state(CompanyInput.name)
+            await query.message.answer("Название компании? До 100 символов в одну строку. /cancel")
+        elif action == "company-save":
+            data = await state.get_data()
+            if await state.get_state() != CompanyInput.confirm.state:
+                return await query.message.answer("Черновик уже обработан или устарел. Откройте /leadpulse.")
+            payload = {key:data[key] for key in ("name", "sla_minutes", "demo")}
+            result = await request("PUT", f"/companies/{data['company_id']}", user, payload)
+            await state.clear()
+            saved = result["company"]
+            await query.message.answer(f"Компания сохранена: {escape(saved['name'])}. Первый ответ за {saved['sla_minutes']} мин.",
+                parse_mode="HTML", reply_markup=keyboard([[("Открыть компанию", f"lp:c:{saved['id']}:0")],
+                                                         [("Выбор компании", "lp:home")]]))
         elif action == "c":
             await state.clear()
             await company_panel(query.message, user, parts[2], int(parts[3]))
@@ -228,7 +303,9 @@ async def callback(query: CallbackQuery, state: FSMContext):
         elif action in ("new", "sample"):
             company_id = parts[2]
             # Read access before creating a draft, including a forged callback.
-            await request("GET", f"/companies/{company_id}/metrics", user)
+            access = await request("GET", f"/companies/{company_id}/metrics", user)
+            if action == "sample" and not access.get("demo", True):
+                return await query.message.answer("Пример доступен только в демокомпании. Для теста выберите демо через /leadpulse.")
             await state.clear()
             await state.update_data(company_id=company_id)
             if action == "new":

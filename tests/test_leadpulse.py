@@ -54,7 +54,9 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def fake_api(self, method, path, user, data=None, params=None):
         self.api_calls.append((method,path,user,data))
         if path == "/companies":
-            return {"items":[{"id":"repair","name":"Demo Repair","demo":True,"sla_minutes":30}]}
+            return {"can_create":True,"items":[{"id":"repair","name":"Demo Repair","demo":True,"sla_minutes":30}]}
+        if method == "PUT" and path.startswith("/companies/"):
+            return {"company":{"id":path.rsplit("/",1)[1],**data},"already_created":False}
         if path.endswith("/metrics"):
             return {"company":"Demo Repair","total":0,"new":0,"overdue":0,"responded":0,
                     "within_sla":0,"won":0,"reminders_need_review":0}
@@ -219,6 +221,84 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         buttons = [b.callback_data for row in message.reply_markup.inline_keyboard for b in row]
         self.assertIn("lp:r:repair:7",buttons)
         self.assertIn("lp:r:repair:14",buttons)
+
+    async def draft_company(self,mode="pilot",name="Test <Company>",sla="45"):
+        await self.feed(data="lp:company-new")
+        await self.feed(data="lp:company-mode:"+mode)
+        await self.feed(text=name)
+        await self.feed(text=sla)
+
+    async def test_company_form_requires_confirmation_then_handles_duplicate_click(self):
+        await self.draft_company()
+        self.assertFalse(any(c[0]=="PUT" for c in self.api_calls))
+        preview=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn("Test &lt;Company&gt;",preview.text)
+        await self.feed(data="lp:company-save")
+        writes=[c for c in self.api_calls if c[0]=="PUT"]
+        self.assertEqual(len(writes),1)
+        self.assertRegex(writes[0][1],r"^/companies/p[a-f0-9]{8}$")
+        self.assertEqual(writes[0][3],{"name":"Test <Company>","sla_minutes":45,"demo":False})
+        await self.feed(data="lp:company-save")
+        self.assertEqual(sum(c[0]=="PUT" for c in self.api_calls),1)
+
+    async def test_company_cancel_and_invalid_sla_never_save(self):
+        await self.draft_company(mode="demo",sla="4")
+        for text in ("1.5","1441","wrong","9"*100):await self.feed(text=text)
+        await self.feed(data="lp:company-save")
+        self.assertFalse(any(c[0]=="PUT" for c in self.api_calls))
+        await self.feed(text="30")
+        await self.feed(text="/cancel")
+        await self.feed(data="lp:company-save")
+        self.assertFalse(any(c[0]=="PUT" for c in self.api_calls))
+
+    async def test_company_timeout_retry_uses_same_id_and_retains_draft(self):
+        await self.draft_company(mode="demo")
+        calls=[]
+        async def save(method,path,user,data=None,params=None):
+            calls.append((path,data))
+            if len(calls)==1:raise self.module.LeadPulseError("Fake unavailable")
+            return {"company":{"id":path.rsplit("/",1)[1],**data},"already_created":True}
+        self.module.request=AsyncMock(side_effect=save)
+        await self.feed(data="lp:company-save")
+        await self.feed(data="lp:company-save")
+        self.assertEqual(len(calls),2)
+        self.assertEqual(calls[0],calls[1])
+        self.assertTrue(calls[0][1]["demo"])
+
+    async def test_company_creation_foreign_actor_and_group_are_blocked(self):
+        await self.feed(data="lp:company-new",user=99)
+        await self.feed(data="lp:company-new",group=True)
+        await self.feed(data="lp:company-save",user=99)
+        self.assertEqual(self.api_calls,[])
+
+    async def test_pilot_company_hides_and_rejects_sample(self):
+        metrics={"company":"Pilot", "demo":False,"total":0,"new":0,"overdue":0,"responded":0,
+                 "within_sla":0,"won":0,"reminders_need_review":0}
+        self.module.request=AsyncMock(side_effect=[{"items":[],"has_more":False},metrics,metrics])
+        await self.feed(data="lp:c:p1234abcd:0")
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn("Данные пилота",screen.text)
+        self.assertNotIn("откройте пример",screen.text)
+        buttons=[b.callback_data for row in screen.reply_markup.inline_keyboard for b in row]
+        self.assertNotIn("lp:sample:p1234abcd",buttons)
+        await self.feed(data="lp:sample:p1234abcd")
+        await self.feed(data="lp:save")
+        self.assertEqual(self.module.request.await_count,3)
+
+    async def test_custom_company_buttons_fit_telegram_callback_limit(self):
+        row={"company_id":"p1234abcd","id":"a"*32,"version":3,"status":"new"}
+        keys=self.module.card_keys(row)
+        for buttons in keys.inline_keyboard:
+            for b in buttons:self.assertLessEqual(len(b.callback_data.encode()),64)
+
+    async def test_home_advertises_creation_only_when_backend_allows_it(self):
+        await self.feed(text="/leadpulse")
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertTrue(any(b.callback_data=="lp:company-new" for row in screen.reply_markup.inline_keyboard for b in row))
+        self.module.request=AsyncMock(return_value={"can_create":False,"items":[]})
+        await self.feed(text="/leadpulse")
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertFalse(any(b.callback_data=="lp:company-new" for row in screen.reply_markup.inline_keyboard for b in row))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

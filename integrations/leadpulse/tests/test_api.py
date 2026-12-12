@@ -50,6 +50,9 @@ class LeadPulseTests(unittest.TestCase):
         TEMP.cleanup()
 
     def setUp(self):
+        self.creator_env = patch.dict(os.environ, {"LEADPULSE_OWNER_ID": str(OWNER)})
+        self.creator_env.start()
+        self.addCleanup(self.creator_env.stop)
         Base.metadata.drop_all(engine)
         Base.metadata.create_all(engine)
         with SessionLocal() as db:
@@ -279,6 +282,70 @@ class LeadPulseTests(unittest.TestCase):
         self.assertEqual(result["new"], 0)
         detail = self.call("GET", f"/companies/repair/leads/{row['id']}").json()
         self.assertEqual(detail["reminder_state"], "cancelled")
+
+    def put_company(self, ident="p1234abcd", demo=False, **changes):
+        return self.call("PUT", f"/companies/{ident}",
+            {"name":"Pilot fixture", "sla_minutes":45, "demo":demo, **changes})
+
+    def test_company_creation_is_empty_owner_scoped_and_idempotent(self):
+        first=self.put_company()
+        self.assertEqual(first.status_code,200,first.text)
+        self.assertFalse(first.json()["already_created"])
+        self.assertFalse(first.json()["company"]["demo"])
+        self.assertTrue(self.put_company().json()["already_created"])
+        self.assertEqual(self.put_company(name="Changed").status_code,409)
+        self.assertEqual(self.call("GET","/companies/p1234abcd/metrics").json()["total"],0)
+        with SessionLocal() as db:
+            self.assertEqual(db.scalar(select(func.count()).select_from(api.Company)),4)
+            self.assertEqual(db.scalar(select(func.count()).select_from(Task)),0)
+            self.assertEqual(db.get(api.Company,"p1234abcd").owner_id,OWNER)
+
+    def test_company_creation_fails_closed_for_unconfigured_or_other_actor(self):
+        payload={"name":"Denied", "sla_minutes":30, "demo":False}
+        self.assertEqual(self.call("PUT","/companies/p00000001",payload,user=99).status_code,403)
+        for configured in ("", "0", "oops", "99"):
+            with patch.dict(os.environ,{"LEADPULSE_OWNER_ID":configured}):
+                self.assertEqual(self.put_company().status_code,403)
+                self.assertFalse(self.call("GET","/companies").json()["can_create"])
+                # Configuration affects creation only, not existing authorized data.
+                self.assertEqual(len(self.call("GET","/companies").json()["items"]),2)
+
+    def test_company_creation_validates_id_name_sla_mode_and_actor_override(self):
+        for changes in ({"name":" "},{"name":"X"*101},{"name":"One\nTwo"},
+                        {"sla_minutes":4},{"sla_minutes":1441},{"sla_minutes":True},
+                        {"sla_minutes":"30"},{"demo":"false"},{"owner_id":99}):
+            self.assertEqual(self.put_company(**changes).status_code,422,changes)
+        for ident in ("repair","p123", "p"+"a"*32, "pGGGGGGGG"):
+            self.assertEqual(self.put_company(ident=ident).status_code,422)
+        response=self.client.put(PREFIX+"/companies/p1234abcd",json={"name":"No token","sla_minutes":30,"demo":True})
+        self.assertEqual(response.status_code,403)
+
+    def test_custom_company_sla_and_mode_reach_actual_task_without_cross_company_leaks(self):
+        self.assertEqual(self.put_company(demo=True).status_code,200)
+        self.assertEqual(self.put_company(ident="p00000002",demo=False).status_code,200)
+        for ident,tag in (("p1234abcd","demo"),("p00000002","pilot")):
+            row=self.create(company=ident)
+            self.assertEqual(row["due_at"]-row["created_at"],45*60)
+            with SessionLocal() as db:
+                task=db.get(Task,row["task_id"])
+                self.assertIn(tag,task.tags_json)
+                self.assertEqual(task.user_id,f"leadpulse:{ident}:{OWNER}")
+            other="p00000002" if ident=="p1234abcd" else "p1234abcd"
+            self.assertEqual(self.call("GET",f"/companies/{other}/leads/{row['id']}").status_code,404)
+            self.assertEqual(self.call("GET",f"/companies/{ident}/metrics",user=99).status_code,404)
+
+    def test_parallel_company_save_creates_one_company(self):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(lambda _:self.put_company(),range(2)))
+        self.assertTrue(all(r.status_code==200 for r in results),[r.text for r in results])
+        self.assertEqual(sum(not r.json()["already_created"] for r in results),1)
+
+    def test_existing_foreign_company_cannot_be_reclaimed(self):
+        with SessionLocal() as db:
+            db.add(api.Company(id="p1234abcd",name="Other",owner_id=99,demo=True,sla_minutes=30))
+            db.commit()
+        self.assertEqual(self.put_company().status_code,409)
+        with SessionLocal() as db:self.assertEqual(db.get(api.Company,"p1234abcd").owner_id,99)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

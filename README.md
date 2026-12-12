@@ -3,7 +3,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![aiogram](https://img.shields.io/badge/aiogram-3.23-2CA5E0?logo=telegram&logoColor=white)](https://docs.aiogram.dev/)
 [![Tests](https://github.com/pavellukonin7-ai/LogicPulse-Workspace-Bot/actions/workflows/tests.yml/badge.svg)](https://github.com/pavellukonin7-ai/LogicPulse-Workspace-Bot/actions/workflows/tests.yml)
-[![Version](https://img.shields.io/badge/version-1.3.1--leadpulse-111827)](VERSION)
+[![Version](https://img.shields.io/badge/version-1.3.2--leadpulse-111827)](VERSION)
 
 Единый Telegram-бот для личных планов, командных задач, напоминаний и работы
 с AI. Проект объединяет управление задачами, AI-помощника, генератор QR-кодов
@@ -27,11 +27,13 @@
 - работа 24/7 через `systemd`;
 - автоматическое переподключение после сетевых ошибок.
 
-## LeadPulse 0.2.0
+## LeadPulse 0.3.0
 
 В бот добавлен модуль обращений: компания, клиент, контакт, запрос, задача на первый ответ и напоминание. Отметка ответа завершает связанную задачу Text-to-Action и останавливает напоминание. Напоминания и формы LeadPulse работают без AI.
 
 Сводки за 7 и 14 дней показывают обращения, сохранённые за период, их текущие статусы, просрочки и время до отметки ответа. Период и правила расчёта указаны в самом отчёте.
+
+Через `/leadpulse` можно добавить пустую тестовую компанию или кабинет пилота и задать срок первого ответа. Форма требует подтверждения; пример заявки доступен только для демо. Для создания компаний тот же `LEADPULSE_OWNER_ID` нужно настроить в API Text-to-Action.
 
 Модуль включается через `LEADPULSE_ENABLED=1` после настройки владельца, отдельного токена и API. Подробности и ограничения: [подключение LeadPulse](integrations/leadpulse/README.md).
 

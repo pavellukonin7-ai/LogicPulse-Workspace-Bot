@@ -1,33 +1,42 @@
 {
   "checked_on": "2026-12-12",
+  "integration_version": "0.3.0",
   "bot_suite": {
     "result": "passed",
-    "tests": 38
+    "tests": 45
   },
   "api_suite": {
     "result": "passed",
-    "tests": 23,
+    "tests": 29,
     "database": "isolated temporary SQLite",
     "models": "public text-to-action-assistant sources"
   },
-  "telegram_delivery": "captured test transport; no live messages",
-  "paid_ai_requests": 0,
-  "source_base_commit": "69f80ea64c12b6f2227c84babdb8bbaf4485c209",
-  "notes": [
-    "Runtime databases, credentials and per-user deployment reports are excluded.",
-    "Service permission tests require the installed Linux service and are run separately."
-  ],
   "integration_scenarios": {
     "result": "passed",
-    "fictional_companies": 2,
+    "new_fixture_companies": 2,
+    "company_modes": [
+      "demo",
+      "pilot"
+    ],
     "linked_tasks": 2,
     "all_tasks_completed": true,
-    "duplicate_reminders": 0,
-    "reminders_after_response": 0,
-    "reports_rendered": 4,
+    "duplicate_companies": 0,
+    "sample_blocked_in_pilot": true,
+    "cross_company_access_blocked": true,
+    "reports_rendered": 2,
+    "telegram_callback_limit_checked": true,
+    "reminders_after_completion": 0,
     "backend": "real HTTP",
     "database": "separate temporary container",
-    "telegram_delivery": "captured",
     "temporary_container_removed": true
-  }
+  },
+  "telegram_delivery": "captured test transport; no live messages",
+  "paid_ai_requests": 0,
+  "source_base_commit": "b0aada90de4cb5b27fe63c5765188d897f6469b5",
+  "notes": [
+    "Real companies and their willingness to pay have not been tested.",
+    "Runtime databases, credentials and per-user deployment reports are excluded.",
+    "Service permission tests require the installed Linux service and are run separately."
+  ]
 }
+
