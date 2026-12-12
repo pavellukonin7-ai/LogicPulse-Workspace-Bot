@@ -103,8 +103,14 @@ def card_keys(row):
 
 async def panel(message, user):
     data = await request("GET", "/companies", user)
-    rows = [[(("Демо · " if c["demo"] else "Пилот · ") + c["name"][:45],
-              "lp:c:" + c["id"] + ":0")] for c in data["items"]]
+    rows = []
+    for c in data["items"]:
+        name = c["name"]
+        if c["demo"]:
+            name = name.removeprefix("Демо:").strip() or name
+        else:
+            name = "Пилот · " + name
+        rows.append([(name[:52], "lp:c:" + c["id"] + ":0")])
     if data.get("can_create"):
         rows.append([("Добавить компанию", "lp:company-new")])
     await message.answer("<b>LeadPulse</b>\nВыберите компанию.\n"
