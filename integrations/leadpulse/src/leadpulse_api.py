@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import BigInteger, Boolean, Float, Integer, String, Text, UniqueConstraint, select, update
 from sqlalchemy.exc import IntegrityError
@@ -241,18 +241,25 @@ def change(company_id: str, lead_id: str, payload: ChangeStatus,
 
 
 @router.get("/companies/{company_id}/metrics")
-def metrics(company_id: str, user: int = Depends(actor), db: Session = Depends(get_db)):
+def metrics(company_id: str, days: int | None = Query(default=None, ge=1, le=90),
+            user: int = Depends(actor), db: Session = Depends(get_db)):
     scope = company(db, company_id, user)
     sync_tasks(db, scope)
-    rows = db.scalars(select(Lead).where(Lead.company_id == company_id)).all()
-    responded = [row for row in rows if row.responded_at is not None]
     now = time.time()
+    since = now - days * 86400 if days is not None else None
+    query = select(Lead).where(Lead.company_id == company_id)
+    if since is not None:
+        query = query.where(Lead.created_at >= since, Lead.created_at <= now)
+    rows = db.scalars(query).all()
+    responded = [row for row in rows if row.responded_at is not None]
     return {"company": scope.name, "demo": scope.demo, "total": len(rows),
+        "period_days": days, "period_from": since, "period_to": now,
         "new": sum(row.status == "new" for row in rows),
         "overdue": sum(row.status == "new" and row.due_at <= now for row in rows),
         "responded": len(responded), "within_sla": sum(row.responded_at <= row.due_at for row in responded),
         "mean_response_minutes": round(sum((row.responded_at-row.created_at)/60 for row in responded)/len(responded), 1) if responded else None,
         "won": sum(row.status == "won" for row in rows),
+        "lost": sum(row.status == "lost" for row in rows),
         "reminders_need_review": sum(row.reminder_state in ("failed", "unknown") or
             (row.reminder_state == "claimed" and now-(row.reminder_at or now)>120) for row in rows)}
 
@@ -302,3 +309,4 @@ def resolve(company_id: str, lead_id: str, payload: ReminderResult,
     event(db, row, user, "reminder_" + row.reminder_state)
     db.commit()
     return {"state": row.reminder_state}
+

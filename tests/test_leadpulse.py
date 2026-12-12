@@ -183,5 +183,43 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         callbacks = [b.callback_data for buttons in message.reply_markup.inline_keyboard for b in buttons]
         self.assertIn("lp:c:repair:0",callbacks)
 
+    async def report(self, responded=2, average=10.0, demo=True):
+        self.module.request = AsyncMock(return_value={
+            "company":"<Demo>", "demo":demo, "period_from":1799395200, "period_to":1800000000,
+            "total":6, "new":3, "overdue":2, "responded":responded, "within_sla":1 if responded else 0,
+            "mean_response_minutes":average, "won":1, "lost":1, "reminders_need_review":1})
+        await self.feed(data="lp:r:video:7")
+        return [c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+
+    async def test_report_button_renders_cohort_numbers_and_uses_selected_company(self):
+        message = await self.report()
+        self.module.request.assert_awaited_once_with("GET", "/companies/video/metrics", 123456789, params={"days":7})
+        for value in ("Сводка за 7 дней", "&lt;Demo&gt;", "50.0%", "10.0 мин.",
+                      "неактуально: 1", "не подтверждает доставку", "Демонстрационные данные"):
+            self.assertIn(value, message.text)
+        buttons = [b.callback_data for row in message.reply_markup.inline_keyboard for b in row]
+        self.assertIn("lp:r:video:14", buttons)
+        self.assertIn("lp:c:video:0", buttons)
+
+    async def test_empty_report_has_no_percentage_or_zero_response_time(self):
+        message = await self.report(responded=0, average=None, demo=False)
+        self.assertIn("нет отмеченных ответов", message.text)
+        self.assertNotIn("0.0%", message.text)
+        self.assertNotIn("0.0 мин.", message.text)
+        self.assertIn("Данные пилота", message.text)
+        self.assertNotIn("Демонстрационные данные", message.text)
+
+    async def test_report_invalid_period_and_foreign_callback_never_request_api(self):
+        await self.feed(data="lp:r:video:999")
+        await self.feed(data="lp:r:video:14",user=99)
+        self.assertEqual(self.api_calls, [])
+
+    async def test_company_panel_exposes_both_report_periods(self):
+        message = await self.show_company([],0)
+        buttons = [b.callback_data for row in message.reply_markup.inline_keyboard for b in row]
+        self.assertIn("lp:r:repair:7",buttons)
+        self.assertIn("lp:r:repair:14",buttons)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

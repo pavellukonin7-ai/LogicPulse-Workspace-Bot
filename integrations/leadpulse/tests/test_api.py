@@ -211,5 +211,75 @@ class LeadPulseTests(unittest.TestCase):
             "customer":"Test Customer","contact":"DEMO ONLY","request":"Test service request"})
         self.assertEqual(response.status_code,409)
 
+    def test_report_period_boundaries_and_existing_all_time_metrics(self):
+        now = 1800000000.0
+        for i, age in enumerate([0, 7*86400, 7*86400+1, 14*86400, 14*86400+1, -1]):
+            row = self.create(key=f"report:{i}")
+            with SessionLocal() as db:
+                db.get(api.Lead, row["id"]).created_at = now-age
+                db.commit()
+        with patch.object(api.time, "time", return_value=now):
+            week = self.call("GET", "/companies/repair/metrics?days=7").json()
+            fortnight = self.call("GET", "/companies/repair/metrics?days=14").json()
+            all_time = self.call("GET", "/companies/repair/metrics").json()
+        self.assertEqual(week["total"], 2)
+        self.assertEqual(fortnight["total"], 4)
+        self.assertEqual(all_time["total"], 6)
+        self.assertEqual((week["period_days"], week["period_from"], week["period_to"]),
+                         (7, now-7*86400, now))
+        self.assertIsNone(all_time["period_from"])
+
+    def test_report_counts_responses_outcomes_and_average_for_selected_cohort(self):
+        now = 1800000000.0
+        scenarios = [("new", None, -1, "pending"), ("new", None, 100, "pending"),
+                     ("contacted", 5, 600, "cancelled"), ("won", 15, 600, "cancelled"),
+                     ("lost", None, 600, "cancelled"), ("new", None, -1, "unknown")]
+        for i, (status, minutes, due, reminder) in enumerate(scenarios):
+            item = self.create(key=f"counts:{i}")
+            with SessionLocal() as db:
+                row = db.get(api.Lead, item["id"])
+                row.created_at = now-3600
+                row.due_at = row.created_at+due if minutes else now+due
+                row.status = status
+                row.responded_at = row.created_at+minutes*60 if minutes else None
+                row.reminder_state = reminder
+                db.commit()
+        self.create(company="video", key="outside-company")
+        old = self.create(key="outside-period")
+        with SessionLocal() as db:
+            db.get(api.Lead, old["id"]).created_at = now-15*86400
+            db.commit()
+        with patch.object(api.time, "time", return_value=now):
+            result = self.call("GET", "/companies/repair/metrics?days=7").json()
+        self.assertEqual({k:result[k] for k in ("total","new","overdue","responded","within_sla",
+            "mean_response_minutes","won","lost","reminders_need_review")},
+            {"total":6,"new":3,"overdue":2,"responded":2,"within_sla":1,
+             "mean_response_minutes":10.0,"won":1,"lost":1,"reminders_need_review":1})
+
+    def test_report_empty_cohort_has_no_invented_response_time(self):
+        result = self.call("GET", "/companies/video/metrics?days=14").json()
+        self.assertEqual(result["total"], 0)
+        self.assertEqual(result["responded"], 0)
+        self.assertIsNone(result["mean_response_minutes"])
+
+    def test_report_period_validation_and_access(self):
+        for days in ("0", "-1", "91", "abc", "1.5"):
+            self.assertEqual(self.call("GET", f"/companies/repair/metrics?days={days}").status_code, 422)
+        self.assertEqual(self.call("GET", "/companies/private/metrics?days=7").status_code, 404)
+        self.assertEqual(self.call("GET", "/companies/repair/metrics?days=7", user=99).status_code, 404)
+        self.assertEqual(self.client.get(PREFIX+"/companies/repair/metrics?days=7").status_code, 403)
+
+    def test_report_syncs_existing_task_completion_and_stops_reminder(self):
+        row = self.create()
+        with SessionLocal() as db:
+            db.get(Task,row["task_id"]).status = "done"
+            db.commit()
+        result = self.call("GET", "/companies/repair/metrics?days=7").json()
+        self.assertEqual(result["responded"], 1)
+        self.assertEqual(result["new"], 0)
+        detail = self.call("GET", f"/companies/repair/leads/{row['id']}").json()
+        self.assertEqual(detail["reminder_state"], "cancelled")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

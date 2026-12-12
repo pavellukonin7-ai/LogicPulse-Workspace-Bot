@@ -166,6 +166,8 @@ async def company_panel(message, user, company_id, offset):
         navigation.append(("Далее", f"lp:c:{company_id}:{offset+10}"))
     if navigation:
         rows.append(navigation)
+    rows.append([("Сводка за 7 дней", f"lp:r:{company_id}:7"),
+                 ("За 14 дней", f"lp:r:{company_id}:14")])
     rows.append([("Выбор компании", "lp:home")])
     if listing["items"]:
         hint = "Выберите обращение из списка или добавьте новое."
@@ -173,12 +175,36 @@ async def company_panel(message, user, company_id, offset):
         hint = "На этой странице обращений нет. Вернитесь назад."
     else:
         hint = "Пустой список — добавьте обращение или откройте пример."
-    text = (f"<b>{escape(metrics['company'])}</b>\nДемонстрационные данные\n"
+    label = "Демонстрационные данные" if metrics.get("demo", True) else "Данные пилота"
+    text = (f"<b>{escape(metrics['company'])}</b>\n{label}\n"
         f"Обращений: {metrics['total']} · новых: {metrics['new']} · просрочено: {metrics['overdue']}\n"
         f"Отметили ответ: {metrics['responded']} · в срок: {metrics['within_sla']}\n"
         f"Успех: {metrics['won']} · напоминания требуют проверки: {metrics['reminders_need_review']}\n\n"
         + hint)
     await message.answer(text, reply_markup=keyboard(rows), parse_mode="HTML")
+
+
+async def summary(message, user, company_id, days):
+    if days not in (7, 14):
+        raise ValueError("Unsupported report period")
+    data = await request("GET", f"/companies/{company_id}/metrics", user, params={"days": days})
+    label = "Демонстрационные данные" if data["demo"] else "Данные пилота"
+    responded = data["responded"]
+    rate = f"{100 * data['within_sla'] / responded:.1f}%" if responded else "нет отмеченных ответов"
+    average = data["mean_response_minutes"]
+    average_text = f"{average:.1f} мин." if average is not None else "нет отмеченных ответов"
+    text = (f"<b>LeadPulse · Сводка за {days} дней</b>\n{escape(data['company'])}\n{label}\n"
+        f"{deadline(data['period_from'])} — {deadline(data['period_to'])}\n"
+        "Выборка: обращения, сохранённые в этот период; статусы на момент отчёта.\n\n"
+        f"Обращений: {data['total']}\nНовых без ответа: {data['new']} · просрочено: {data['overdue']}\n"
+        f"Отметили ответ: {responded} · в срок: {data['within_sla']}\n"
+        f"Доля в срок среди отмеченных ответов: {rate}\nСреднее время до отметки ответа: {average_text}\n"
+        f"Успех: {data['won']} · неактуально: {data['lost']}\n"
+        f"Напоминания требуют проверки: {data['reminders_need_review']}\n\n"
+        "Время считается от сохранения обращения. Отметка ответа не подтверждает доставку клиенту.")
+    await message.answer(text, parse_mode="HTML", reply_markup=keyboard([
+        [("7 дней", f"lp:r:{company_id}:7"), ("14 дней", f"lp:r:{company_id}:14")],
+        [("К обращениям", f"lp:c:{company_id}:0")]]))
 
 
 @router.callback_query(F.data.startswith("lp:"))
@@ -196,6 +222,9 @@ async def callback(query: CallbackQuery, state: FSMContext):
         elif action == "c":
             await state.clear()
             await company_panel(query.message, user, parts[2], int(parts[3]))
+        elif action == "r":
+            await state.clear()
+            await summary(query.message, user, parts[2], int(parts[3]))
         elif action in ("new", "sample"):
             company_id = parts[2]
             # Read access before creating a draft, including a forged callback.
@@ -263,3 +292,4 @@ async def reminder_loop(bot):
         except Exception as exc:
             logger.warning("LeadPulse reminder iteration failed: %s", type(exc).__name__)
         await asyncio.sleep(30)
+
