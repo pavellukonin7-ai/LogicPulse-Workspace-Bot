@@ -1,0 +1,265 @@
+"""Private LeadPulse pilot in the existing LogicPulse bot; no AI calls."""
+import asyncio
+from datetime import datetime, timedelta, timezone
+from html import escape
+import logging
+import os
+from pathlib import Path
+
+import httpx
+from aiogram import F, Router
+from aiogram.filters import Command, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+router = Router(name="leadpulse")
+logger = logging.getLogger(__name__)
+OWNER = int((os.getenv("LEADPULSE_OWNER_ID", "") or "0"))
+BASE = os.getenv("LEADPULSE_URL", "http://127.0.0.1:18080") + "/integrations/leadpulse"
+STATUSES = {"new": "Новое", "contacted": "Ответили клиенту", "won": "Успех", "lost": "Неактуально"}
+REMINDERS = {"pending": "ожидает срока", "claimed": "проверяется", "sent": "отправлено",
+    "cancelled": "остановлено", "failed": "нужна проверка", "unknown": "доставка не подтверждена"}
+
+
+class LeadPulseError(Exception):
+    pass
+
+
+class LeadInput(StatesGroup):
+    customer = State()
+    contact = State()
+    request = State()
+    confirm = State()
+
+
+async def request(method, path, user, data=None, params=None):
+    try:
+        token = Path(os.getenv("LEADPULSE_TOKEN_FILE", "/opt/leadpulse/secrets/token")).read_text().strip()
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+            response = await client.request(method, BASE + path, json=data, params=params,
+                headers={"Authorization": "Bearer " + token, "X-Telegram-User-Id": str(user)})
+        if response.status_code == 409:
+            raise LeadPulseError("Карточка изменилась. Откройте её заново; повторная заявка не создавалась.")
+        if response.status_code in (403, 404):
+            raise LeadPulseError("Обращение недоступно.")
+        response.raise_for_status()
+        return response.json()
+    except (OSError, httpx.HTTPError):
+        raise LeadPulseError("LeadPulse временно недоступен. Повторите действие позже.") from None
+
+
+def keyboard(rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=text, callback_data=data) for text, data in row] for row in rows])
+
+
+def allowed(target):
+    message = target.message if isinstance(target, CallbackQuery) else target
+    return (target.from_user is not None and target.from_user.id == OWNER and
+            message is not None and message.chat.type == "private" and message.chat.id == OWNER)
+
+
+async def deny(target):
+    if isinstance(target, CallbackQuery):
+        await target.answer("Пилот доступен владельцу в личном чате.", show_alert=True)
+    else:
+        await target.answer("LeadPulse: пилот доступен владельцу в личном чате.")
+
+
+def deadline(stamp):
+    return datetime.fromtimestamp(stamp, timezone(timedelta(hours=3))).strftime("%d.%m %H:%M МСК")
+
+
+def card(row):
+    return (f"<b>LeadPulse · {escape(STATUSES[row['status']])}</b>\n"
+        f"Клиент: {escape(row['customer'])}\nКонтакт: {escape(row['contact'])}\n\n"
+        f"{escape(row['request'])}\n\nПервый ответ до: {deadline(row['due_at'])}\n"
+        f"Задача: <code>{escape(row['task_id'])}</code>\n"
+        f"Напоминание: {escape(REMINDERS.get(row['reminder_state'], 'нужна проверка'))}")
+
+
+def card_keys(row):
+    company_id, ident, version = row["company_id"], row["id"], row["version"]
+    rows = []
+    if row["status"] == "new":
+        rows.append([("Ответили клиенту", f"lp:a:{company_id}:{ident}:{version}:contacted")])
+    if row["status"] in ("new", "contacted"):
+        rows.append([("Успех", f"lp:a:{company_id}:{ident}:{version}:won"),
+                     ("Неактуально", f"lp:a:{company_id}:{ident}:{version}:lost")])
+    rows.append([("К обращениям", f"lp:c:{company_id}:0")])
+    return keyboard(rows)
+
+
+async def panel(message, user):
+    data = await request("GET", "/companies", user)
+    await message.answer("<b>LeadPulse</b>\nВыберите компанию.\n"
+        "Пока это два вымышленных демосценария. Внешним клиентам сообщения не отправляются.",
+        reply_markup=keyboard([[(c["name"], "lp:c:" + c["id"] + ":0")] for c in data["items"]]),
+        parse_mode="HTML")
+
+
+@router.message(Command("leadpulse"))
+async def command(message: Message, state: FSMContext):
+    if not allowed(message):
+        return await deny(message)
+    await state.clear()
+    try:
+        await panel(message, message.from_user.id)
+    except LeadPulseError as exc:
+        await message.answer(str(exc))
+
+
+@router.message(StateFilter(LeadInput), Command("cancel"))
+async def cancel(message: Message, state: FSMContext):
+    if not allowed(message):
+        return await deny(message)
+    await state.clear()
+    await message.answer("Черновик отменён. Обращение не сохранено. /leadpulse")
+
+
+@router.message(StateFilter(LeadInput), ~F.text.startswith("/"))
+async def input_message(message: Message, state: FSMContext):
+    if not allowed(message):
+        return await deny(message)
+    text = (message.text or "").strip()
+    current = await state.get_state()
+    if current == LeadInput.confirm.state:
+        return await message.answer("Проверьте карточку и нажмите «Сохранить» или начните заново: /leadpulse.")
+    limits = {LeadInput.customer.state: 100, LeadInput.contact.state: 200, LeadInput.request.state: 1500}
+    if not text or len(text) > limits.get(current, 0):
+        return await message.answer(f"Отправьте текст длиной от 1 до {limits.get(current, 1500)} символов.")
+    if current == LeadInput.customer.state:
+        await state.update_data(customer=text)
+        await state.set_state(LeadInput.contact)
+        await message.answer("Контакт клиента: телефон, @username или ссылка. Для демо можно написать «тестовый контакт».")
+    elif current == LeadInput.contact.state:
+        await state.update_data(contact=text)
+        await state.set_state(LeadInput.request)
+        await message.answer("Что нужно клиенту? Кратко опишите обращение.")
+    elif current == LeadInput.request.state:
+        await state.update_data(request=text, source_key=f"tg:{message.chat.id}:{message.message_id}")
+        await state.set_state(LeadInput.confirm)
+        data = await state.get_data()
+        await preview(message, data)
+
+
+async def preview(message, data):
+    await message.answer(f"<b>Проверьте обращение</b>\nКлиент: {escape(data['customer'])}\n"
+        f"Контакт: {escape(data['contact'])}\n\n{escape(data['request'])}\n\n"
+        "После сохранения появится задача на первый ответ.",
+        reply_markup=keyboard([[("Сохранить", "lp:save")], [("Отменить", "lp:home")]]),
+        parse_mode="HTML")
+
+
+async def company_panel(message, user, company_id, offset):
+    listing = await request("GET", f"/companies/{company_id}/leads", user, params={"offset": offset})
+    metrics = await request("GET", f"/companies/{company_id}/metrics", user)
+    rows = [[("Добавить обращение", "lp:new:" + company_id), ("Пример", "lp:sample:" + company_id)]]
+    for row in listing["items"]:
+        rows.append([(f"{STATUSES[row['status']]} · {row['customer'][:28]}",
+                      f"lp:v:{company_id}:{row['id']}")])
+    navigation = []
+    if offset:
+        navigation.append(("Назад", f"lp:c:{company_id}:{max(0,offset-10)}"))
+    if listing["has_more"]:
+        navigation.append(("Далее", f"lp:c:{company_id}:{offset+10}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([("Выбор компании", "lp:home")])
+    if listing["items"]:
+        hint = "Выберите обращение из списка или добавьте новое."
+    elif metrics["total"]:
+        hint = "На этой странице обращений нет. Вернитесь назад."
+    else:
+        hint = "Пустой список — добавьте обращение или откройте пример."
+    text = (f"<b>{escape(metrics['company'])}</b>\nДемонстрационные данные\n"
+        f"Обращений: {metrics['total']} · новых: {metrics['new']} · просрочено: {metrics['overdue']}\n"
+        f"Отметили ответ: {metrics['responded']} · в срок: {metrics['within_sla']}\n"
+        f"Успех: {metrics['won']} · напоминания требуют проверки: {metrics['reminders_need_review']}\n\n"
+        + hint)
+    await message.answer(text, reply_markup=keyboard(rows), parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("lp:"))
+async def callback(query: CallbackQuery, state: FSMContext):
+    if not allowed(query):
+        return await deny(query)
+    await query.answer()
+    try:
+        parts = query.data.split(":")
+        action = parts[1]
+        user = query.from_user.id
+        if action == "home":
+            await state.clear()
+            await panel(query.message, user)
+        elif action == "c":
+            await state.clear()
+            await company_panel(query.message, user, parts[2], int(parts[3]))
+        elif action in ("new", "sample"):
+            company_id = parts[2]
+            # Read access before creating a draft, including a forged callback.
+            await request("GET", f"/companies/{company_id}/metrics", user)
+            await state.clear()
+            await state.update_data(company_id=company_id)
+            if action == "new":
+                await state.set_state(LeadInput.customer)
+                await query.message.answer("Имя клиента или название организации? Отмена: /cancel.")
+            else:
+                data = {"company_id": company_id, "customer": "Демо-клиент",
+                    "contact": "Тестовый контакт — не использовать для отправки",
+                    "request": "Нужна диагностика ноутбука и стоимость ремонта." if company_id == "repair"
+                               else "Нужен короткий ролик о компании. Уточнить сроки и бюджет.",
+                    "source_key": f"demo:{query.message.chat.id}:{query.message.message_id}"}
+                await state.update_data(**data)
+                await state.set_state(LeadInput.confirm)
+                await preview(query.message, data)
+        elif action == "save":
+            data = await state.get_data()
+            if await state.get_state() != LeadInput.confirm.state or "source_key" not in data:
+                return await query.message.answer("Черновик уже обработан или устарел. Откройте /leadpulse.")
+            payload = {key: data[key] for key in ("source_key", "customer", "contact", "request")}
+            result = await request("POST", f"/companies/{data['company_id']}/leads", user, payload)
+            await state.clear()
+            row = result["lead"]
+            await query.message.answer(card(row), reply_markup=card_keys(row), parse_mode="HTML")
+        elif action == "v":
+            row = await request("GET", f"/companies/{parts[2]}/leads/{parts[3]}", user)
+            await query.message.answer(card(row), reply_markup=card_keys(row), parse_mode="HTML")
+        elif action == "a":
+            row = await request("PATCH", f"/companies/{parts[2]}/leads/{parts[3]}", user,
+                {"expected_version": int(parts[4]), "status": parts[5]})
+            await query.message.answer(card(row), reply_markup=card_keys(row), parse_mode="HTML")
+    except (LeadPulseError, ValueError, IndexError) as exc:
+        await query.message.answer(str(exc) if isinstance(exc, LeadPulseError) else "Кнопка устарела. Откройте /leadpulse.")
+
+
+async def notify_once(bot):
+    data = await request("POST", "/reminders/claim", OWNER)
+    for item in data["items"]:
+        row, token = item["lead"], item["token"]
+        path = f"/companies/{row['company_id']}/leads/{row['id']}"
+        ready = await request("GET", path + "/reminder-ready", OWNER, params={"token": token})
+        outcome = "cancelled"
+        if ready["active"]:
+            try:
+                await bot.send_message(item["chat_id"], "Срок первого ответа истёк.\n\n" + card(row),
+                    reply_markup=card_keys(row), parse_mode="HTML")
+                outcome = "sent"
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # A timeout may mean Telegram accepted it. Do not retry blindly.
+                outcome = "unknown"
+        await request("POST", path + "/reminder-result", OWNER, {"token": token, "outcome": outcome})
+
+
+async def reminder_loop(bot):
+    while True:
+        try:
+            await notify_once(bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("LeadPulse reminder iteration failed: %s", type(exc).__name__)
+        await asyncio.sleep(30)

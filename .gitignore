@@ -25,3 +25,10 @@ dist/
 .vscode/
 *.zip
 
+
+# LeadPulse local integration state
+integrations/leadpulse/secrets/
+integrations/leadpulse/backups/
+integrations/leadpulse/qa/
+.env.*
+!.env.example

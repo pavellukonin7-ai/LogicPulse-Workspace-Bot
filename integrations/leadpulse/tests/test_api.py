@@ -1,0 +1,215 @@
+"""Integration checks against the real Text-to-Action models, isolated SQLite only."""
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
+
+TEMP = tempfile.TemporaryDirectory(prefix="leadpulse-test-")
+os.environ["DATABASE_URL"] = "sqlite:///" + str(Path(TEMP.name) / "test.db")
+os.environ["AI_PROVIDER"] = "mock"
+os.environ["LEADPULSE_TOKEN"] = "unit-test-token-not-a-real-secret-" * 2
+
+import httpx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+from app.db.database import Base, SessionLocal, engine
+from app.db.models import Task
+assert Path(engine.url.database).resolve().parent == Path(TEMP.name).resolve(), 'Refusing non-test database'
+
+source = Path(__file__).parents[1] / "src" / "leadpulse_api.py"
+spec = importlib.util.spec_from_file_location("leadpulse_candidate", source)
+api = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(api)
+OWNER = 123456789
+headers = {"Authorization": "Bearer " + os.environ["LEADPULSE_TOKEN"], "X-Telegram-User-Id": str(OWNER)}
+app = FastAPI()
+app.include_router(api.router)
+PREFIX = "/integrations/leadpulse"
+
+
+def no_network(*args, **kwargs):
+    raise AssertionError("External network/AI requests are forbidden in this test")
+
+
+class LeadPulseTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.network = patch.object(httpx.HTTPTransport, "handle_request", no_network)
+        cls.network.start()
+        cls.client = TestClient(app)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.client.close()
+        cls.network.stop()
+        engine.dispose()
+        TEMP.cleanup()
+
+    def setUp(self):
+        Base.metadata.drop_all(engine)
+        Base.metadata.create_all(engine)
+        with SessionLocal() as db:
+            api.seed_demo_companies(db, OWNER)
+            db.add(api.Company(id="private", name="Other", owner_id=99, demo=False, sla_minutes=20))
+            db.commit()
+
+    def call(self, method, path, body=None, user=OWNER):
+        return self.client.request(method, PREFIX + path, json=body,
+            headers={**headers, "X-Telegram-User-Id": str(user)})
+
+    def create(self, company="repair", key="tg:1:1", **changes):
+        body = {"source_key": key, "customer": "Test Customer", "contact": "DEMO ONLY",
+                "request": "Test service request", **changes}
+        response = self.call("POST", f"/companies/{company}/leads", body)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["lead"]
+
+    def age(self, row):
+        with SessionLocal() as db:
+            obj = db.get(api.Lead, row["id"])
+            obj.due_at = 1
+            db.commit()
+
+    def test_authentication_required(self):
+        response = self.client.get(PREFIX + "/companies", headers={"X-Telegram-User-Id": str(OWNER)})
+        self.assertEqual(response.status_code, 403)
+
+    def test_owner_header_required_and_scoped(self):
+        self.assertEqual(self.client.get(PREFIX + "/companies",
+            headers={"Authorization": headers["Authorization"]}).status_code, 422)
+        self.assertEqual(len(self.call("GET", "/companies").json()["items"]), 2)
+        self.assertEqual(self.call("GET", "/companies", user=555).json()["items"], [])
+
+    def test_creates_real_task_in_same_transaction(self):
+        row = self.create()
+        with SessionLocal() as db:
+            task = db.get(Task, row["task_id"])
+            self.assertEqual(task.status, "open")
+            self.assertEqual(task.user_id, f"leadpulse:repair:{OWNER}")
+            self.assertIn("Test service request", task.source_text)
+            self.assertEqual(db.scalar(select(func.count()).select_from(api.Event)), 1)
+
+    def test_duplicate_delivery_creates_one_task(self):
+        first = self.create()
+        again = self.create()
+        self.assertEqual(first["id"], again["id"])
+        with SessionLocal() as db:
+            self.assertEqual(db.scalar(select(func.count()).select_from(Task)), 1)
+
+    def test_changed_duplicate_rejected(self):
+        self.create()
+        response = self.call("POST", "/companies/repair/leads",
+            {"source_key":"tg:1:1","customer":"Changed","contact":"DEMO","request":"Changed"})
+        self.assertEqual(response.status_code, 409)
+
+    def test_company_boundary_blocks_read_and_write(self):
+        row = self.create()
+        self.assertEqual(self.call("GET", f"/companies/video/leads/{row['id']}").status_code, 404)
+        self.assertEqual(self.call("PATCH", f"/companies/video/leads/{row['id']}",
+            {"status":"won","expected_version":1}).status_code, 404)
+        self.assertEqual(self.call("GET", "/companies/private/leads").status_code, 404)
+        self.assertEqual(self.call("GET", f"/companies/repair/leads/{row['id']}", user=99).status_code, 404)
+
+    def test_empty_and_oversized_input_rejected(self):
+        for body in [
+            {"source_key":"x","customer":" ","contact":"DEMO","request":"Test"},
+            {"source_key":"x","customer":"Test","contact":"DEMO","request":"x"*1501},
+            {"source_key":"x","customer":"Test","contact":"DEMO","request":"Test","user_id":"victim"},
+        ]:
+            self.assertEqual(self.call("POST", "/companies/repair/leads", body).status_code, 422)
+
+    def test_contacted_closes_task_and_cancels_reminder(self):
+        row = self.create()
+        self.age(row)
+        response = self.call("PATCH", f"/companies/repair/leads/{row['id']}",
+            {"status":"contacted","expected_version":1})
+        self.assertEqual(response.status_code, 200)
+        with SessionLocal() as db:
+            self.assertEqual(db.get(Task, row["task_id"]).status, "done")
+        self.assertEqual(self.call("POST", "/reminders/claim").json()["items"], [])
+
+    def test_existing_task_completion_stops_reminder(self):
+        row = self.create()
+        self.age(row)
+        with SessionLocal() as db:
+            db.get(Task,row["task_id"]).status = "done"
+            db.commit()
+        self.assertEqual(self.call("POST", "/reminders/claim").json()["items"], [])
+        self.assertEqual(self.call("GET", f"/companies/repair/leads/{row['id']}").json()["status"], "contacted")
+
+    def test_closed_lost_does_not_count_as_customer_response(self):
+        row = self.create()
+        response = self.call("PATCH", f"/companies/repair/leads/{row['id']}",
+            {"status":"lost","expected_version":1})
+        self.assertEqual(response.json()["reminder_state"], "cancelled")
+        self.assertEqual(self.call("GET", "/companies/repair/metrics").json()["responded"], 0)
+
+    def test_stale_status_change_rejected(self):
+        row = self.create()
+        path = f"/companies/repair/leads/{row['id']}"
+        self.call("PATCH",path,{"status":"contacted","expected_version":1})
+        self.assertEqual(self.call("PATCH",path,{"status":"won","expected_version":1}).status_code,409)
+        self.assertEqual(self.call("PATCH",path,{"status":"won","expected_version":2}).status_code,200)
+        self.assertEqual(self.call("PATCH",path,{"status":"lost","expected_version":3}).status_code,409)
+
+    def test_not_due_never_claimed(self):
+        self.create()
+        self.assertEqual(self.call("POST","/reminders/claim").json()["items"], [])
+
+    def test_reminder_claimed_once_across_restart(self):
+        row=self.create()
+        self.age(row)
+        self.assertEqual(len(self.call("POST","/reminders/claim").json()["items"]),1)
+        engine.dispose()
+        self.assertEqual(self.call("POST","/reminders/claim").json()["items"], [])
+
+    def test_parallel_claim_is_single(self):
+        row=self.create()
+        self.age(row)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            result=list(pool.map(lambda _: self.call("POST","/reminders/claim").json(), range(2)))
+        self.assertEqual(sum(len(x["items"]) for x in result),1)
+
+    def test_reply_after_claim_blocks_send(self):
+        row=self.create()
+        self.age(row)
+        item=self.call("POST","/reminders/claim").json()["items"][0]
+        self.call("PATCH",f"/companies/repair/leads/{row['id']}",{"status":"contacted","expected_version":1})
+        response=self.client.get(PREFIX+f"/companies/repair/leads/{row['id']}/reminder-ready",
+            params={"token":item["token"]},headers=headers)
+        self.assertFalse(response.json()["active"])
+
+    def test_unknown_delivery_not_retried(self):
+        row=self.create()
+        self.age(row)
+        item=self.call("POST","/reminders/claim").json()["items"][0]
+        path=f"/companies/repair/leads/{row['id']}/reminder-result"
+        self.assertEqual(self.call("POST",path,{"token":"0"*32,"outcome":"sent"}).status_code,409)
+        self.assertEqual(self.call("POST",path,{"token":item["token"],"outcome":"unknown"}).status_code,200)
+        self.assertEqual(self.call("POST","/reminders/claim").json()["items"],[])
+        self.assertEqual(self.call("GET","/companies/repair/metrics").json()["reminders_need_review"],1)
+
+    def test_metrics_and_pagination_are_company_scoped(self):
+        for i in range(12): self.create(key=f"tg:1:{i}")
+        self.create(company="video")
+        result=self.call("GET","/companies/repair/leads").json()
+        self.assertEqual(len(result["items"]),10)
+        self.assertTrue(result["has_more"])
+        self.assertEqual(self.call("GET","/companies/repair/metrics").json()["total"],12)
+        self.assertEqual(self.call("GET","/companies/video/metrics").json()["total"],1)
+
+    def test_missing_task_is_not_recreated_silently(self):
+        row=self.create()
+        with SessionLocal() as db:
+            db.delete(db.get(Task,row["task_id"]))
+            db.commit()
+        response=self.call("POST","/companies/repair/leads",{"source_key":"tg:1:1",
+            "customer":"Test Customer","contact":"DEMO ONLY","request":"Test service request"})
+        self.assertEqual(response.status_code,409)
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

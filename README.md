@@ -3,7 +3,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![aiogram](https://img.shields.io/badge/aiogram-3.23-2CA5E0?logo=telegram&logoColor=white)](https://docs.aiogram.dev/)
 [![Tests](https://github.com/pavellukonin7-ai/LogicPulse-Workspace-Bot/actions/workflows/tests.yml/badge.svg)](https://github.com/pavellukonin7-ai/LogicPulse-Workspace-Bot/actions/workflows/tests.yml)
-[![Version](https://img.shields.io/badge/version-1.2.1--telegram--proxy-111827)](VERSION)
+[![Version](https://img.shields.io/badge/version-1.3.0--leadpulse-111827)](VERSION)
 
 Единый Telegram-бот для личных планов, командных задач, напоминаний и работы
 с AI. Проект объединяет управление задачами, AI-помощника, генератор QR-кодов
@@ -27,6 +27,12 @@
 - работа 24/7 через `systemd`;
 - автоматическое переподключение после сетевых ошибок.
 
+## LeadPulse 0.1.2
+
+В бот добавлен модуль обращений: компания, клиент, контакт, запрос, задача на первый ответ и напоминание. Отметка ответа завершает связанную задачу Text-to-Action и останавливает напоминание. Напоминания и формы LeadPulse работают без AI.
+
+Модуль включается через `LEADPULSE_ENABLED=1` после настройки владельца, отдельного токена и API. Подробности и ограничения: [подключение LeadPulse](integrations/leadpulse/README.md).
+
 ## Команды
 
 | Команда | Назначение |
@@ -41,6 +47,7 @@
 | `/team_user Имя` | Показать задачи участника |
 | `/team_csv` | Экспортировать задачи в CSV |
 | `/ai` | Открыть AI-помощника |
+| `/leadpulse` | Обращения LeadPulse, если модуль включён |
 | `/calc выражение` | Выполнить вычисление |
 | `/cancel` | Отменить текущий сценарий |
 
@@ -139,7 +146,7 @@ journalctl -u logicpulse-bot.service -n 50 --no-pager
 python -m unittest discover -s tests -v
 ```
 
-Текущая сборка проходит 22 автоматических теста.
+В общий набор включены 12 проверок LeadPulse: форма, права доступа, статусы, отмена, напоминания и корректные пустые состояния. Дополнительно доступны 18 интеграционных проверок API с изолированной SQLite. Проверки прав файла токена выполняются отдельно на сервере с установленной службой.
 
 ## Автор
 

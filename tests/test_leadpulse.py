@@ -1,0 +1,187 @@
+"""Exercise actual aiogram routing/FSM and reminders with a fake Telegram transport."""
+import asyncio
+import importlib.util
+from pathlib import Path
+import time
+import unittest
+import os
+from unittest.mock import AsyncMock, patch
+from aiogram import Bot, Dispatcher
+from aiogram.client.session.base import BaseSession
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.methods import SendMessage
+from aiogram.types import Message, Update
+
+
+class CaptureSession(BaseSession):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+    async def close(self):
+        pass
+    async def make_request(self, bot, method, timeout=None):
+        self.calls.append(method)
+        if isinstance(method, SendMessage):
+            return Message.model_validate({"message_id": len(self.calls), "date": int(time.time()),
+                "chat": {"id": method.chat_id, "type": "private"}, "text": method.text,
+                "from": {"id": 123456, "is_bot": True, "first_name": "Test"}})
+        return True
+    async def stream_content(self, *args, **kwargs):
+        if False:
+            yield b""
+
+
+class BotTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.owner_env = patch.dict(os.environ, {"LEADPULSE_OWNER_ID": "123456789"})
+        self.owner_env.start()
+        self.addCleanup(self.owner_env.stop)
+        spec = importlib.util.spec_from_file_location("leadpulse_bot_test", Path(__file__).parents[1]/"tg_LogicPulse_bot/handlers/leadpulse.py")
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+        self.session = CaptureSession()
+        self.bot = Bot("123456:" + "A"*35, session=self.session)
+        self.dp = Dispatcher(storage=MemoryStorage())
+        self.dp.include_router(self.module.router)
+        self.next_id = 1
+        self.api_calls = []
+        self.module.request = AsyncMock(side_effect=self.fake_api)
+
+    async def asyncTearDown(self):
+        await self.dp.storage.close()
+        await self.bot.session.close()
+
+    async def fake_api(self, method, path, user, data=None, params=None):
+        self.api_calls.append((method,path,user,data))
+        if path == "/companies":
+            return {"items":[{"id":"repair","name":"Demo Repair","demo":True,"sla_minutes":30}]}
+        if path.endswith("/metrics"):
+            return {"company":"Demo Repair","total":0,"new":0,"overdue":0,"responded":0,
+                    "within_sla":0,"won":0,"reminders_need_review":0}
+        if path.endswith("/leads") and method == "POST":
+            self.saved = {"id":"1"*32, "company_id":"repair", "version":1,"status":"new",
+                "task_id":"task-test", "due_at":2000000000,"reminder_state":"pending", **data}
+            return {"lead":self.saved, "already_created":False}
+        raise AssertionError((method,path))
+
+    async def feed(self, text=None, data=None, user=123456789, group=False):
+        ident=self.next_id
+        self.next_id += 1
+        person={"id":user,"is_bot":False,"first_name":"Demo"}
+        message={"message_id":ident,"date":int(time.time()),"from":person,
+                 "chat":{"id":-100123 if group else user,"type":"group" if group else "private"}}
+        if text is not None:
+            message["text"]=text
+        payload={"update_id":ident}
+        if data:
+            payload["callback_query"]={"id":str(ident),"from":person,"chat_instance":"test",
+                "data":data,"message":message}
+        else:
+            if text and text.startswith("/"):
+                message["entities"]=[{"type":"bot_command","offset":0,"length":len(text.split()[0])}]
+            payload["message"]=message
+        await self.dp.feed_update(self.bot, Update.model_validate(payload))
+
+    def test_html_escaped(self):
+        row={"customer":"<script>","contact":"<b>x</b>","request":"<a href='bad'>bad</a>",
+            "status":"new","due_at":2000000000,"task_id":"test","reminder_state":"pending"}
+        result=self.module.card(row)
+        self.assertIn("&lt;script&gt;",result)
+        self.assertNotIn("<script>",result)
+
+    async def test_owner_command_and_foreign_private_or_group_denied(self):
+        await self.feed(text="/leadpulse")
+        self.assertEqual(len(self.api_calls),1)
+        await self.feed(text="/leadpulse",user=99)
+        await self.feed(text="/leadpulse",group=True)
+        self.assertEqual(len(self.api_calls),1)
+
+    async def test_complete_form_and_duplicate_confirm(self):
+        await self.feed(data="lp:new:repair")
+        await self.feed(text="Demo <Customer>")
+        await self.feed(text="No real contact")
+        await self.feed(text="Repair request")
+        self.assertFalse(any(c[0]=="POST" for c in self.api_calls))
+        await self.feed(data="lp:save")
+        self.assertEqual(sum(c[0]=="POST" for c in self.api_calls),1)
+        self.assertEqual(self.saved["customer"],"Demo <Customer>")
+        await self.feed(data="lp:save")
+        self.assertEqual(sum(c[0]=="POST" for c in self.api_calls),1)
+        self.assertTrue(any("Задача:" in (getattr(c,"text","") or "") for c in self.session.calls))
+
+    async def test_cancel_clears_draft(self):
+        await self.feed(data="lp:new:repair")
+        await self.feed(text="Demo")
+        await self.feed(text="/cancel")
+        await self.feed(data="lp:save")
+        self.assertFalse(any(c[0]=="POST" for c in self.api_calls))
+
+    async def test_sample_is_draft_until_confirmation(self):
+        await self.feed(data="lp:sample:repair")
+        self.assertFalse(any(c[0]=="POST" for c in self.api_calls))
+        await self.feed(data="lp:save")
+        self.assertEqual(sum(c[0]=="POST" for c in self.api_calls),1)
+
+    async def test_callback_by_other_actor_does_not_read_or_mutate(self):
+        await self.feed(data="lp:a:repair:"+"1"*32+":1:won",user=99)
+        self.assertEqual(self.api_calls,[])
+
+    async def test_oversized_input_not_saved(self):
+        await self.feed(data="lp:new:repair")
+        await self.feed(text="x"*101)
+        self.assertFalse(any(c[0]=="POST" for c in self.api_calls))
+
+    async def test_stopped_reminder_is_not_sent(self):
+        row={"id":"1"*32,"company_id":"repair"}
+        self.module.request=AsyncMock(side_effect=[
+            {"items":[{"lead":row,"token":"2"*32,"chat_id":123456789}]},
+            {"active":False},{"state":"cancelled"}])
+        send=AsyncMock()
+        await self.module.notify_once(type("FakeBot",(),{"send_message":send})())
+        send.assert_not_awaited()
+        self.assertEqual(self.module.request.call_args.args[3]["outcome"],"cancelled")
+
+    async def test_uncertain_telegram_result_is_recorded_without_retry(self):
+        row={"id":"1"*32,"company_id":"repair","version":1,"status":"new",
+             "customer":"Demo","contact":"Demo","request":"Test","task_id":"test",
+             "due_at":1,"reminder_state":"claimed"}
+        self.module.request=AsyncMock(side_effect=[
+            {"items":[{"lead":row,"token":"2"*32,"chat_id":123456789}]},
+            {"active":True},{"state":"unknown"}])
+        send=AsyncMock(side_effect=TimeoutError("fake timeout"))
+        await self.module.notify_once(type("FakeBot",(),{"send_message":send})())
+        self.assertEqual(send.await_count,1)
+        self.assertEqual(self.module.request.call_args.args[3]["outcome"],"unknown")
+
+
+    async def show_company(self, items, total, offset=0):
+        self.module.request = AsyncMock(side_effect=[
+            {"items":items, "has_more":False},
+            {"company":"Demo", "total":total, "new":total, "overdue":0,
+             "responded":0, "within_sla":0, "won":0, "reminders_need_review":0}])
+        await self.feed(data=f"lp:c:repair:{offset}")
+        return [c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+
+    async def test_empty_company_has_empty_state_and_create_action(self):
+        message = await self.show_company([],0)
+        self.assertIn("Пустой список",message.text)
+        callbacks = [b.callback_data for row in message.reply_markup.inline_keyboard for b in row]
+        self.assertIn("lp:new:repair",callbacks)
+
+    async def test_existing_lead_never_shows_empty_list_hint(self):
+        row={"id":"1"*32,"status":"new","customer":"Existing lead"}
+        message = await self.show_company([row],1)
+        self.assertNotIn("Пустой список",message.text)
+        self.assertIn("Выберите обращение",message.text)
+        callbacks = [b.callback_data for buttons in message.reply_markup.inline_keyboard for b in buttons]
+        self.assertIn("lp:v:repair:"+"1"*32,callbacks)
+
+    async def test_empty_page_with_existing_leads_offers_back_navigation(self):
+        message = await self.show_company([],1,10)
+        self.assertNotIn("Пустой список",message.text)
+        self.assertIn("На этой странице",message.text)
+        callbacks = [b.callback_data for buttons in message.reply_markup.inline_keyboard for b in buttons]
+        self.assertIn("lp:c:repair:0",callbacks)
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

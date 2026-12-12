@@ -3,9 +3,11 @@
 """
 import asyncio
 import logging
+import os
+from contextlib import suppress
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
-from aiogram.types import BotCommand
+from aiogram.types import BotCommand, BotCommandScopeChat
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from tg_LogicPulse_bot.config.settings import BOT_TOKEN, TELEGRAM_PROXY_URL
@@ -30,6 +32,8 @@ class BotApplication:
         self.bot = None
         self.dp = None
         self.scheduler = None
+        self.leadpulse_task = None
+        self.leadpulse_enabled = os.getenv("LEADPULSE_ENABLED", "0").lower() in {"1", "true", "yes"}
         self.max_retries = 10
         self.retry_delay = 5
     
@@ -42,6 +46,11 @@ class BotApplication:
         self.dp = Dispatcher(storage=MemoryStorage())
         
         # Регистрация роутеров
+        if self.leadpulse_enabled:
+            from tg_LogicPulse_bot.handlers.leadpulse import OWNER, router, reminder_loop
+            if OWNER <= 0:
+                raise ValueError("LEADPULSE_OWNER_ID must be configured when LeadPulse is enabled")
+            self.dp.include_router(router)
         self.dp.include_router(start_router)
         self.dp.include_router(menu_router)
         self.dp.include_router(add_task_router)
@@ -79,6 +88,14 @@ class BotApplication:
         self.scheduler = ReminderScheduler(self.bot)
         await self.scheduler.start()
         logger.info("Планировщик напоминаний запущен")
+        if self.leadpulse_enabled:
+            self.leadpulse_task = asyncio.create_task(reminder_loop(self.bot))
+            try:
+                commands = await self.bot.get_my_commands()
+                commands = [c for c in commands if c.command != "leadpulse"]
+                await self.bot.set_my_commands(commands + [BotCommand(command="leadpulse", description="Обращения LeadPulse")], scope=BotCommandScopeChat(chat_id=OWNER))
+            except Exception:
+                logger.warning("LeadPulse command shortcut not installed; /leadpulse remains available")
     
     async def run(self):
         """Запуск бота с автоматическим переподключением"""
@@ -131,6 +148,11 @@ class BotApplication:
     
     async def cleanup(self):
         """Очистка ресурсов"""
+        if self.leadpulse_task:
+            self.leadpulse_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.leadpulse_task
+            self.leadpulse_task = None
         if self.scheduler:
             try:
                 await asyncio.wait_for(self.scheduler.stop(), timeout=5)

@@ -1,0 +1,20 @@
+{
+  "checked_on": "2026-12-12",
+  "bot_suite": {
+    "result": "passed",
+    "tests": 34
+  },
+  "api_suite": {
+    "result": "passed",
+    "tests": 18,
+    "database": "isolated temporary SQLite",
+    "models": "public text-to-action-assistant sources"
+  },
+  "telegram_delivery": "captured test transport; no live messages",
+  "paid_ai_requests": 0,
+  "source_base_commit": "8b2103123141be9f01fb160c97f4ba2a5ebd3e64",
+  "notes": [
+    "Runtime databases, credentials and per-user deployment reports are excluded.",
+    "Service permission tests require the installed Linux service and are run separately."
+  ]
+}
