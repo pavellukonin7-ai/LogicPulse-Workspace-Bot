@@ -347,6 +347,58 @@ class LeadPulseTests(unittest.TestCase):
         self.assertEqual(self.put_company().status_code,409)
         with SessionLocal() as db:self.assertEqual(db.get(api.Company,"p1234abcd").owner_id,99)
 
+    def test_lead_filters_classify_statuses_and_exact_deadline(self):
+        now=1800000000.0
+        expected={"all":set(),"new":set(),"overdue":set(),"contacted":set(),"closed":set()}
+        for i,(status,due) in enumerate((("new",now+1),("new",now),("new",now-1),
+                                       ("contacted",now-1),("won",now-1),("lost",now-1))):
+            item=self.create(key=f"filter:{i}")
+            with SessionLocal() as db:
+                row=db.get(api.Lead,item["id"]);row.status=status;row.due_at=due;db.commit()
+            expected["all"].add(item["id"])
+            if status=="new":expected["new"].add(item["id"])
+            if status=="new" and due<=now:expected["overdue"].add(item["id"])
+            if status=="contacted":expected["contacted"].add(item["id"])
+            if status in ("won","lost"):expected["closed"].add(item["id"])
+        with patch.object(api.time,"time",return_value=now):
+            for view,ids in expected.items():
+                response=self.call("GET",f"/companies/repair/leads?view={view}")
+                self.assertEqual(response.status_code,200,response.text)
+                result=response.json()
+                self.assertEqual({r["id"] for r in result["items"]},ids,view)
+                self.assertEqual(result["total"],len(ids))
+                self.assertEqual(result["view"],view)
+
+    def test_lead_filter_is_applied_before_pagination(self):
+        for i in range(12):
+            row=self.create(key=f"closed:{i}")
+            self.call("PATCH",f"/companies/repair/leads/{row['id']}",{"status":"lost","expected_version":1})
+            self.create(key=f"open:{i}")
+        first=self.call("GET","/companies/repair/leads?view=closed").json()
+        second=self.call("GET","/companies/repair/leads?view=closed&offset=10").json()
+        self.assertEqual((len(first["items"]),first["has_more"],first["total"]),(10,True,12))
+        self.assertEqual((len(second["items"]),second["has_more"],second["total"]),(2,False,12))
+        self.assertTrue(all(r["status"]=="lost" for r in first["items"]+second["items"]))
+        self.assertEqual(len({r["id"] for r in first["items"]+second["items"]}),12)
+        self.assertEqual(self.call("GET","/companies/repair/leads?view=closed&offset=20").json()["items"],[])
+
+    def test_lead_filter_syncs_completed_task_before_filtering(self):
+        row=self.create();self.age(row)
+        with SessionLocal() as db:db.get(Task,row["task_id"]).status="done";db.commit()
+        self.assertEqual(self.call("GET","/companies/repair/leads?view=overdue").json()["total"],0)
+        self.assertEqual(self.call("GET","/companies/repair/leads?view=contacted").json()["total"],1)
+        self.assertEqual(self.call("GET",f"/companies/repair/leads/{row['id']}").json()["reminder_state"],"cancelled")
+
+    def test_lead_filters_validate_and_preserve_company_and_actor_boundaries(self):
+        self.create(company="video")
+        self.assertEqual(self.call("GET","/companies/repair/leads?view=new").json()["total"],0)
+        self.assertEqual(self.call("GET","/companies/video/leads?view=new").json()["total"],1)
+        self.assertEqual(self.call("GET","/companies/video/leads?view=new",user=99).status_code,404)
+        self.assertEqual(self.call("GET","/companies/private/leads?view=all").status_code,404)
+        self.assertEqual(self.call("GET","/companies/repair/leads?view=invalid").status_code,422)
+        self.assertEqual(self.call("GET","/companies/repair/leads?view=all&offset=-1").status_code,422)
+        self.assertEqual(self.client.get(PREFIX+"/companies/repair/leads?view=all").status_code,403)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

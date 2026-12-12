@@ -300,6 +300,61 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
         self.assertFalse(any(b.callback_data=="lp:company-new" for row in screen.reply_markup.inline_keyboard for b in row))
 
+    async def filtered_list(self,items,total=11,offset=10,view="o",more=True):
+        self.module.request=AsyncMock(side_effect=[
+            {"items":items,"total":total,"has_more":more},
+            {"company":"Fixture","demo":True,"total":30,"new":20,"overdue":11,
+             "responded":5,"within_sla":5,"won":3,"reminders_need_review":0}])
+        await self.feed(data=f"lp:c:repair:{offset}:{view}")
+        return [c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+
+    async def test_filtered_list_preserves_view_in_pages_and_card_links(self):
+        row={"id":"a"*32,"status":"new","customer":"Fixture"}
+        message=await self.filtered_list([row])
+        self.assertEqual(self.module.request.await_args_list[0].kwargs["params"],{"offset":10,"view":"overdue"})
+        buttons=[b.callback_data for row in message.reply_markup.inline_keyboard for b in row]
+        self.assertIn("lp:c:repair:0:o",buttons)
+        self.assertIn("lp:c:repair:20:o",buttons)
+        self.assertIn("lp:v:repair:"+"a"*32+":o",buttons)
+        self.assertIn("Фильтр: Просроченные · найдено: 11",message.text)
+        self.assertIn("Обращений: 30",message.text)
+
+    async def test_empty_filter_is_not_reported_as_empty_company(self):
+        message=await self.filtered_list([],total=0,offset=0,more=False)
+        self.assertIn("В этом фильтре обращений нет",message.text)
+        self.assertNotIn("Пустой список",message.text)
+        self.assertNotIn("Вернитесь назад",message.text)
+        self.assertTrue(any(b.callback_data=="lp:c:repair:0" for row in message.reply_markup.inline_keyboard for b in row))
+
+    async def test_filtered_card_and_status_change_keep_back_navigation(self):
+        row={"id":"a"*32,"company_id":"repair","customer":"Fixture","contact":"Fake contact",
+             "request":"Fixture request","status":"new","due_at":1800000000,"task_id":"test",
+             "version":1,"reminder_state":"pending"}
+        self.module.request=AsyncMock(side_effect=[row,{**row,"status":"contacted","version":2}])
+        await self.feed(data="lp:v:repair:"+row["id"]+":o")
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        buttons=[b.callback_data for row in screen.reply_markup.inline_keyboard for b in row]
+        self.assertIn("lp:a:repair:"+row["id"]+":1:contacted:o",buttons)
+        await self.feed(data="lp:a:repair:"+row["id"]+":1:contacted:o")
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertTrue(any(b.callback_data=="lp:c:repair:0:o" for row in screen.reply_markup.inline_keyboard for b in row))
+        self.assertEqual(self.module.request.await_args_list[1].args[3],{"expected_version":1,"status":"contacted"})
+
+    async def test_invalid_filter_never_reads_or_changes_api(self):
+        for data in ("lp:c:repair:0:bad","lp:v:repair:"+"a"*32+":bad",
+                     "lp:a:repair:"+"a"*32+":1:won:bad"):
+            await self.feed(data=data)
+        await self.feed(data="lp:c:repair:0:o",user=99)
+        self.assertEqual(self.api_calls,[])
+
+    async def test_filtered_action_buttons_fit_telegram_limit_and_legacy_buttons_still_work(self):
+        row={"company_id":"p1234abcd","id":"a"*32,"version":3,"status":"new"}
+        for view in self.module.VIEWS:
+            for buttons in self.module.card_keys(row,view).inline_keyboard:
+                for b in buttons:self.assertLessEqual(len(b.callback_data.encode()),64)
+        message=await self.show_company([],0)
+        self.assertTrue(any(b.callback_data=="lp:c:repair:0:o" for row in message.reply_markup.inline_keyboard for b in row))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

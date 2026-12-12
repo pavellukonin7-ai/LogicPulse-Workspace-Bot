@@ -11,7 +11,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi import Path as ApiPath
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import BigInteger, Boolean, Float, Integer, String, Text, UniqueConstraint, select, update
+from sqlalchemy import BigInteger, Boolean, Float, Integer, String, Text, UniqueConstraint, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -242,14 +242,26 @@ def create(company_id: str, payload: NewLead, user: int = Depends(actor), db: Se
 
 
 @router.get("/companies/{company_id}/leads")
-def listing(company_id: str, offset: int = 0, user: int = Depends(actor), db: Session = Depends(get_db)):
+def listing(company_id: str, offset: int = 0,
+            view: Literal["all", "new", "overdue", "contacted", "closed"] = "all",
+            user: int = Depends(actor), db: Session = Depends(get_db)):
     scope = company(db, company_id, user)
     if offset < 0:
         raise HTTPException(422, "Invalid offset")
     sync_tasks(db, scope)
-    rows = db.scalars(select(Lead).where(Lead.company_id == company_id)
-        .order_by(Lead.created_at.desc(), Lead.id).offset(offset).limit(11)).all()
-    return {"items": [render(row) for row in rows[:10]], "has_more": len(rows) > 10}
+    query = select(Lead).where(Lead.company_id == company_id)
+    if view == "new":
+        query = query.where(Lead.status == "new")
+    elif view == "overdue":
+        query = query.where(Lead.status == "new", Lead.due_at <= time.time())
+    elif view == "contacted":
+        query = query.where(Lead.status == "contacted")
+    elif view == "closed":
+        query = query.where(Lead.status.in_(("won", "lost")))
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    rows = db.scalars(query.order_by(Lead.created_at.desc(), Lead.id).offset(offset).limit(11)).all()
+    return {"items": [render(row) for row in rows[:10]], "has_more": len(rows) > 10,
+            "total": total, "view": view}
 
 
 @router.get("/companies/{company_id}/leads/{lead_id}")

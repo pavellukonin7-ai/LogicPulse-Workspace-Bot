@@ -21,6 +21,14 @@ BASE = os.getenv("LEADPULSE_URL", "http://127.0.0.1:18080") + "/integrations/lea
 STATUSES = {"new": "Новое", "contacted": "Ответили клиенту", "won": "Успех", "lost": "Неактуально"}
 REMINDERS = {"pending": "ожидает срока", "claimed": "проверяется", "sent": "отправлено",
     "cancelled": "остановлено", "failed": "нужна проверка", "unknown": "доставка не подтверждена"}
+VIEWS = {"a": ("Все", "all"), "n": ("Новые", "new"), "o": ("Просроченные", "overdue"),
+         "r": ("Ответили", "contacted"), "c": ("Закрытые", "closed")}
+
+
+def view_suffix(view):
+    if view not in VIEWS:
+        raise ValueError("Invalid view")
+    return "" if view == "a" else ":" + view
 
 
 class LeadPulseError(Exception):
@@ -89,15 +97,16 @@ def card(row):
         f"Напоминание: {escape(REMINDERS.get(row['reminder_state'], 'нужна проверка'))}")
 
 
-def card_keys(row):
+def card_keys(row, view="a"):
     company_id, ident, version = row["company_id"], row["id"], row["version"]
+    suffix = view_suffix(view)
     rows = []
     if row["status"] == "new":
-        rows.append([("Ответили клиенту", f"lp:a:{company_id}:{ident}:{version}:contacted")])
+        rows.append([("Ответили клиенту", f"lp:a:{company_id}:{ident}:{version}:contacted{suffix}")])
     if row["status"] in ("new", "contacted"):
-        rows.append([("Успех", f"lp:a:{company_id}:{ident}:{version}:won"),
-                     ("Неактуально", f"lp:a:{company_id}:{ident}:{version}:lost")])
-    rows.append([("К обращениям", f"lp:c:{company_id}:0")])
+        rows.append([("Успех", f"lp:a:{company_id}:{ident}:{version}:won{suffix}"),
+                     ("Неактуально", f"lp:a:{company_id}:{ident}:{version}:lost{suffix}")])
+    rows.append([("К обращениям", f"lp:c:{company_id}:0{suffix}")])
     return keyboard(rows)
 
 
@@ -201,21 +210,28 @@ async def preview(message, data):
         parse_mode="HTML")
 
 
-async def company_panel(message, user, company_id, offset):
-    listing = await request("GET", f"/companies/{company_id}/leads", user, params={"offset": offset})
+async def company_panel(message, user, company_id, offset, view="a"):
+    suffix = view_suffix(view)
+    params = {"offset": offset}
+    if view != "a":
+        params["view"] = VIEWS[view][1]
+    listing = await request("GET", f"/companies/{company_id}/leads", user, params=params)
     metrics = await request("GET", f"/companies/{company_id}/metrics", user)
     create_row = [("Добавить обращение", "lp:new:" + company_id)]
     if metrics.get("demo", True):
         create_row.append(("Пример", "lp:sample:" + company_id))
     rows = [create_row]
+    tabs = [("✓ " if key == view else "") + label for key, (label, _) in VIEWS.items()]
+    filters = [(tabs[i], f"lp:c:{company_id}:0{view_suffix(key)}") for i, key in enumerate(VIEWS)]
+    rows.extend([filters[:2], filters[2:4], filters[4:]])
     for row in listing["items"]:
         rows.append([(f"{STATUSES[row['status']]} · {row['customer'][:28]}",
-                      f"lp:v:{company_id}:{row['id']}")])
+                      f"lp:v:{company_id}:{row['id']}{suffix}")])
     navigation = []
     if offset:
-        navigation.append(("Назад", f"lp:c:{company_id}:{max(0,offset-10)}"))
+        navigation.append(("Назад", f"lp:c:{company_id}:{max(0,offset-10)}{suffix}"))
     if listing["has_more"]:
-        navigation.append(("Далее", f"lp:c:{company_id}:{offset+10}"))
+        navigation.append(("Далее", f"lp:c:{company_id}:{offset+10}{suffix}"))
     if navigation:
         rows.append(navigation)
     rows.append([("Сводка за 7 дней", f"lp:r:{company_id}:7"),
@@ -223,16 +239,20 @@ async def company_panel(message, user, company_id, offset):
     rows.append([("Выбор компании", "lp:home")])
     if listing["items"]:
         hint = "Выберите обращение из списка или добавьте новое."
+    elif view != "a" and not listing.get("total", 0):
+        hint = "В этом фильтре обращений нет. Нажмите «Все», чтобы вернуться к общему списку."
     elif metrics["total"]:
         hint = "На этой странице обращений нет. Вернитесь назад."
     else:
         hint = ("Пустой список — добавьте обращение или откройте пример." if metrics.get("demo", True)
                 else "Пока обращений нет — добавьте первое обращение.")
     label = "Демонстрационные данные" if metrics.get("demo", True) else "Данные пилота"
+    found = listing.get("total", metrics["total"])
     text = (f"<b>{escape(metrics['company'])}</b>\n{label}\n"
         f"Обращений: {metrics['total']} · новых: {metrics['new']} · просрочено: {metrics['overdue']}\n"
         f"Отметили ответ: {metrics['responded']} · в срок: {metrics['within_sla']}\n"
-        f"Успех: {metrics['won']} · напоминания требуют проверки: {metrics['reminders_need_review']}\n\n"
+        f"Успех: {metrics['won']} · напоминания требуют проверки: {metrics['reminders_need_review']}\n"
+        f"Счётчики компании — за всё время.\nФильтр: {VIEWS[view][0]} · найдено: {found}\n\n"
         + hint)
     await message.answer(text, reply_markup=keyboard(rows), parse_mode="HTML")
 
@@ -301,8 +321,10 @@ async def callback(query: CallbackQuery, state: FSMContext):
                 parse_mode="HTML", reply_markup=keyboard([[("Открыть компанию", f"lp:c:{saved['id']}:0")],
                                                          [("Выбор компании", "lp:home")]]))
         elif action == "c":
+            view = parts[4] if len(parts) > 4 else "a"
+            view_suffix(view)
             await state.clear()
-            await company_panel(query.message, user, parts[2], int(parts[3]))
+            await company_panel(query.message, user, parts[2], int(parts[3]), view)
         elif action == "r":
             await state.clear()
             await summary(query.message, user, parts[2], int(parts[3]))
@@ -336,12 +358,16 @@ async def callback(query: CallbackQuery, state: FSMContext):
             row = result["lead"]
             await query.message.answer(card(row), reply_markup=card_keys(row), parse_mode="HTML")
         elif action == "v":
+            view = parts[4] if len(parts) > 4 else "a"
+            view_suffix(view)
             row = await request("GET", f"/companies/{parts[2]}/leads/{parts[3]}", user)
-            await query.message.answer(card(row), reply_markup=card_keys(row), parse_mode="HTML")
+            await query.message.answer(card(row), reply_markup=card_keys(row, view), parse_mode="HTML")
         elif action == "a":
+            view = parts[6] if len(parts) > 6 else "a"
+            view_suffix(view)
             row = await request("PATCH", f"/companies/{parts[2]}/leads/{parts[3]}", user,
                 {"expected_version": int(parts[4]), "status": parts[5]})
-            await query.message.answer(card(row), reply_markup=card_keys(row), parse_mode="HTML")
+            await query.message.answer(card(row), reply_markup=card_keys(row, view), parse_mode="HTML")
     except (LeadPulseError, ValueError, IndexError) as exc:
         await query.message.answer(str(exc) if isinstance(exc, LeadPulseError) else "Кнопка устарела. Откройте /leadpulse.")
 

@@ -1,13 +1,13 @@
 {
   "checked_on": "2026-12-12",
-  "integration_version": "0.3.0",
+  "integration_version": "0.4.0",
   "bot_suite": {
     "result": "passed",
-    "tests": 45
+    "tests": 50
   },
   "api_suite": {
     "result": "passed",
-    "tests": 29,
+    "tests": 33,
     "database": "isolated temporary SQLite",
     "models": "public text-to-action-assistant sources"
   },
@@ -18,7 +18,7 @@
       "demo",
       "pilot"
     ],
-    "linked_tasks": 2,
+    "linked_tasks": 14,
     "all_tasks_completed": true,
     "duplicate_companies": 0,
     "sample_blocked_in_pilot": true,
@@ -28,11 +28,17 @@
     "reminders_after_completion": 0,
     "backend": "real HTTP",
     "database": "separate temporary container",
-    "temporary_container_removed": true
+    "temporary_container_removed": true,
+    "filter_pages": [
+      10,
+      2
+    ],
+    "filters_checked": 5,
+    "filter_context_preserved": true
   },
   "telegram_delivery": "captured test transport; no live messages",
   "paid_ai_requests": 0,
-  "source_base_commit": "b0aada90de4cb5b27fe63c5765188d897f6469b5",
+  "source_base_commit": "ebb07f370518b9e349f36302d70ab61c9ebc3884",
   "notes": [
     "Real companies and their willingness to pay have not been tested.",
     "Runtime databases, credentials and per-user deployment reports are excluded.",
