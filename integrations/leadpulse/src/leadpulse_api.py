@@ -11,7 +11,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi import Path as ApiPath
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import BigInteger, Boolean, Float, Integer, String, Text, UniqueConstraint, func, select, update
+from sqlalchemy import BigInteger, Boolean, Float, Integer, String, Text, UniqueConstraint, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -244,6 +244,7 @@ def create(company_id: str, payload: NewLead, user: int = Depends(actor), db: Se
 @router.get("/companies/{company_id}/leads")
 def listing(company_id: str, offset: int = 0,
             view: Literal["all", "new", "overdue", "contacted", "closed"] = "all",
+            q: str = Query(default="", max_length=160),
             user: int = Depends(actor), db: Session = Depends(get_db)):
     scope = company(db, company_id, user)
     if offset < 0:
@@ -258,10 +259,36 @@ def listing(company_id: str, offset: int = 0,
         query = query.where(Lead.status == "contacted")
     elif view == "closed":
         query = query.where(Lead.status.in_(("won", "lost")))
+    needle = q.strip().casefold()
+    if needle:
+        connection = db.connection()
+        if connection.dialect.name != "sqlite":
+            raise HTTPException(501, "LeadPulse search requires SQLite")
+        # SQLite lower() is ASCII-only; register on the actual checked-out
+        # connection, including connections recreated after a pool restart.
+        connection.connection.driver_connection.create_function(
+            "leadpulse_casefold", 1, lambda value: (value or "").casefold(), deterministic=True)
+        query = query.where(or_(
+            func.instr(func.leadpulse_casefold(Lead.customer), needle) > 0,
+            func.instr(func.leadpulse_casefold(Lead.request), needle) > 0))
     total = db.scalar(select(func.count()).select_from(query.subquery()))
     rows = db.scalars(query.order_by(Lead.created_at.desc(), Lead.id).offset(offset).limit(11)).all()
     return {"items": [render(row) for row in rows[:10]], "has_more": len(rows) > 10,
             "total": total, "view": view}
+
+
+class SearchLeads(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    q: str = Field(default="", max_length=160)
+    view: Literal["all", "new", "overdue", "contacted", "closed"] = "all"
+    offset: int = Field(default=0, ge=0)
+
+
+@router.post("/companies/{company_id}/leads/search")
+def search_leads(company_id: str, payload: SearchLeads,
+                 user: int = Depends(actor), db: Session = Depends(get_db)):
+    # The bot uses a JSON body so customer search text is not in access URLs.
+    return listing(company_id, payload.offset, payload.view, payload.q, user, db)
 
 
 @router.get("/companies/{company_id}/leads/{lead_id}")

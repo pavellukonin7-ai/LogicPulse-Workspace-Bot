@@ -399,6 +399,120 @@ class LeadPulseTests(unittest.TestCase):
         self.assertEqual(self.call("GET","/companies/repair/leads?view=all&offset=-1").status_code,422)
         self.assertEqual(self.client.get(PREFIX+"/companies/repair/leads?view=all").status_code,403)
 
+    def search(self,q,company="repair",**extra):
+        return self.call("POST",f"/companies/{company}/leads/search",{"q":q,**extra})
+
+    def test_search_unicode_substring_in_customer_and_request(self):
+        first=self.create(customer="АнНа ЁлКина",request="Ремонт НоутБуКа ThinkPad")
+        second=self.create(key="search:2",customer="STRASSE",request="Съёмка видео")
+        for q,ident in (("  анНА  ",first["id"]),("ёлК",first["id"]),("ноутБУ",first["id"]),
+                        ("THINKpad",first["id"]),("straße",second["id"])):
+            data=self.search(q).json()
+            self.assertEqual([r["id"] for r in data["items"]],[ident],q)
+        engine.dispose()
+        self.assertEqual(self.search("АННА").json()["total"],1)
+
+    def test_search_symbols_are_literals_and_contacts_are_not_searched(self):
+        self.create(customer="Test 100%_quote'",contact="secret-contact",request="Example")
+        self.create(key="other",customer="Ordinary",request="Other")
+        self.assertEqual(self.search("%_").json()["total"],1)
+        self.assertEqual(self.search("' OR 1=1 --").json()["total"],0)
+        self.assertEqual(self.search("secret-contact").json()["total"],0)
+        self.assertEqual(self.search("   ").json()["total"],2)
+
+    def test_search_combines_view_and_pagination_and_clears(self):
+        for i in range(12):self.create(key=f"search:{i}",request="Нужен ремонт")
+        closed=self.create(key="closed-match",request="Нужен ремонт")
+        self.call("PATCH",f"/companies/repair/leads/{closed['id']}",{"status":"lost","expected_version":1})
+        self.create(key="non-match",request="Другой запрос")
+        first=self.search("РЕМОНТ",view="new").json()
+        second=self.search("РЕМОНТ",view="new",offset=10).json()
+        self.assertEqual((first["total"],len(first["items"]),first["has_more"]),(12,10,True))
+        self.assertEqual((second["total"],len(second["items"]),second["has_more"]),(12,2,False))
+        self.assertEqual(self.search("ремонт",view="closed").json()["total"],1)
+        self.assertEqual(self.search("",view="new").json()["total"],13)
+
+    def test_search_access_limits_and_get_compatibility(self):
+        self.create(company="video",customer="Isolated")
+        self.assertEqual(self.search("Isolated").json()["total"],0)
+        self.assertEqual(self.search("Isolated",company="video").json()["total"],1)
+        self.assertEqual(self.call("POST","/companies/video/leads/search",{"q":"Isolated"},user=99).status_code,404)
+        self.assertEqual(self.search("x"*161).status_code,422)
+        self.assertEqual(self.search("x",view="invalid").status_code,422)
+        self.assertEqual(self.search("x",offset=-1).status_code,422)
+        self.assertEqual(self.client.post(PREFIX+"/companies/repair/leads/search",json={"q":"x"}).status_code,403)
+        self.assertEqual(self.call("GET","/companies/video/leads?q=isolated").json()["total"],1)
+
+    def test_bot_search_workflow_against_real_api_and_isolated_database(self):
+        import asyncio
+        import time
+        from aiogram import Bot, Dispatcher
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.methods import SendMessage
+        from aiogram.types import Update
+        root=Path(__file__).parents[3]
+        def load(name,path):
+            spec=importlib.util.spec_from_file_location(name,path)
+            module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+            return module
+        capture=load("capture_search",root/"tests/test_leadpulse.py")
+        bot_module=load("search_workflow_bot",root/"tg_LogicPulse_bot/handlers/leadpulse.py")
+        leads=[self.create(key=f"workflow:{i}",customer=f"Анна {i}") for i in range(12)]
+        self.create(key="other-customer",customer="Другой клиент")
+        self.create(company="video",customer="Анна в другой компании")
+
+        async def run():
+            session=capture.CaptureSession();bot=Bot("123456:"+"A"*35,session=session)
+            dp=Dispatcher(storage=MemoryStorage());dp.include_router(bot_module.router)
+            index=0
+            async def real_api(method,path,user,data=None,params=None):
+                result=self.client.request(method,PREFIX+path,json=data,params=params,
+                    headers={**headers,"X-Telegram-User-Id":str(user)})
+                if result.status_code>=400:raise bot_module.LeadPulseError("Test API request failed")
+                return result.json()
+            bot_module.request=real_api
+            async def feed(data=None,text=None):
+                nonlocal index
+                index+=1;person={"id":OWNER,"is_bot":False,"first_name":"Fixture"}
+                message={"message_id":index,"date":int(time.time()),"from":person,
+                    "chat":{"id":OWNER,"type":"private"}}
+                update={"update_id":index}
+                if data:update["callback_query"]={"id":str(index),"from":person,"chat_instance":"test","data":data,"message":message}
+                else:message["text"]=text;update["message"]=message
+                await dp.feed_update(bot,Update.model_validate(update))
+                return [c for c in session.calls if isinstance(c,SendMessage)][-1]
+            try:
+                await feed(data="lp:s:repair:n")
+                first=await feed(text="  АННА  ")
+                self.assertIn("найдено: 12",first.text)
+                keys=[b.callback_data for row in first.reply_markup.inline_keyboard for b in row]
+                next_page=next(k for k in keys if k.startswith("lp:c:repair:10:n~"))
+                token=next_page.rsplit("~",1)[1]
+                second=await feed(data=next_page)
+                cards=[b.callback_data for row in second.reply_markup.inline_keyboard for b in row if b.callback_data.startswith("lp:v:")]
+                self.assertEqual(len(cards),2)
+                opened=await feed(data=cards[0])
+                action=next(b.callback_data for row in opened.reply_markup.inline_keyboard for b in row if ":1:r:" in b.callback_data)
+                await feed(data=action)
+                refreshed=await feed(data=f"lp:c:repair:0:n~{token}")
+                self.assertIn("найдено: 11",refreshed.text)
+                responded=await feed(data=f"lp:c:repair:0:r~{token}")
+                self.assertIn("найдено: 1",responded.text)
+                cleared=await feed(data="lp:x:repair:n")
+                self.assertNotIn("Поиск:",cleared.text)
+                self.assertIn("найдено: 12",cleared.text)
+                for call in session.calls:
+                    markup=getattr(call,"reply_markup",None)
+                    if markup:
+                        for row in markup.inline_keyboard:
+                            for b in row:self.assertLessEqual(len(b.callback_data.encode()),64)
+            finally:
+                await dp.storage.close();await bot.session.close()
+        asyncio.run(run())
+        self.assertEqual(self.search("АННА",company="video").json()["total"],1)
+        with SessionLocal() as db:
+            self.assertEqual(sum(db.get(Task,row["task_id"]).status=="done" for row in leads),1)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

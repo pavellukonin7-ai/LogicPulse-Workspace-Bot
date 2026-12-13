@@ -355,6 +355,76 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         message=await self.show_company([],0)
         self.assertTrue(any(b.callback_data=="lp:c:repair:0:o" for row in message.reply_markup.inline_keyboard for b in row))
 
+    async def test_search_form_sends_body_and_preserves_filters_pages_and_safe_text(self):
+        await self.feed(data="lp:s:repair:o")
+        self.module.request=AsyncMock(side_effect=[
+            {"items":[{"id":"a"*32,"status":"new","customer":"Found"}],"total":12,"has_more":True},
+            {"company":"Fixture","demo":True,"total":20,"new":20,"overdue":12,"responded":0,
+             "within_sla":0,"won":0,"reminders_need_review":0}])
+        await self.feed(text="  <Анна>  ")
+        self.module.request.assert_any_await("POST","/companies/repair/leads/search",123456789,
+            {"q":"<Анна>","view":"overdue","offset":0})
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn("Поиск: &lt;Анна&gt;",screen.text)
+        keys=[b.callback_data for row in screen.reply_markup.inline_keyboard for b in row]
+        self.assertTrue(any(k.startswith("lp:c:repair:10:o~") for k in keys))
+        self.assertTrue(any(k.startswith("lp:c:repair:0:n~") for k in keys))
+        self.assertIn("lp:x:repair:o",keys)
+
+    async def test_search_empty_oversize_and_cancel_do_not_search(self):
+        await self.feed(data="lp:s:repair:a")
+        before=len(self.api_calls)
+        await self.feed(text=" ")
+        await self.feed(text="x"*161)
+        await self.feed(text="/cancel")
+        self.assertEqual(len(self.api_calls),before)
+        self.assertEqual(len(self.module.SEARCHES),0)
+
+    async def test_search_context_is_scoped_expires_and_blocks_stale_mutation(self):
+        token=self.module.remember_search(123456789,"repair","Needle")
+        self.assertEqual(self.module.search_text(123456789,"repair","o~"+token),"Needle")
+        with self.assertRaises(self.module.LeadPulseError):self.module.search_text(123456789,"video","o~"+token)
+        self.module.SEARCHES[(123456789,"repair",token)]=("Needle",-1000000000)
+        await self.feed(data="lp:a:repair:"+"a"*32+":1:r:o~"+token)
+        self.assertEqual(self.api_calls,[])
+
+    async def test_search_card_callbacks_fit_limit_and_decode_legacy_status(self):
+        token=self.module.remember_search(123456789,"p1234abcd","Needle")
+        row={"company_id":"p1234abcd","id":"a"*32,"version":1,"status":"new",
+             "customer":"Demo","contact":"Fake","request":"Needle","due_at":1800000000,
+             "task_id":"test","reminder_state":"pending"}
+        for view in self.module.VIEWS:
+            for buttons in self.module.card_keys(row,view+"~"+token).inline_keyboard:
+                for b in buttons:self.assertLessEqual(len(b.callback_data.encode()),64)
+        self.module.request=AsyncMock(return_value={**row,"status":"contacted","version":2})
+        await self.feed(data=f"lp:a:p1234abcd:{row['id']}:1:r:o~{token}")
+        self.assertEqual(self.module.request.await_args.args[3]["status"],"contacted")
+
+    async def test_clear_search_keeps_view_and_does_not_expose_query_in_callbacks(self):
+        token=self.module.remember_search(123456789,"repair","Private Name")
+        self.module.request=AsyncMock(side_effect=[
+            {"items":[],"total":0,"has_more":False},
+            {"company":"Demo","demo":True,"total":1,"new":1,"overdue":1,"responded":0,
+             "within_sla":0,"won":0,"reminders_need_review":0}])
+        await self.feed(data="lp:x:repair:o")
+        self.assertEqual(self.module.request.await_args_list[0].args[0],"GET")
+        self.assertEqual(self.module.request.await_args_list[0].kwargs["params"],{"offset":0,"view":"overdue"})
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertNotIn("Поиск:",screen.text)
+        self.assertEqual(self.module.search_text(123456789,"repair","o~"+token),"Private Name")
+
+    async def test_no_search_matches_has_reset_action_not_empty_company_hint(self):
+        token=self.module.remember_search(123456789,"repair","Not found")
+        self.module.request=AsyncMock(side_effect=[
+            {"items":[],"total":0,"has_more":False},
+            {"company":"Fixture","demo":True,"total":5,"new":5,"overdue":0,
+             "responded":0,"within_sla":0,"won":0,"reminders_need_review":0}])
+        await self.feed(data="lp:c:repair:0:a~"+token)
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn("По этому запросу обращений нет",screen.text)
+        self.assertNotIn("Пустой список",screen.text)
+        self.assertTrue(any(b.callback_data=="lp:x:repair:a" for row in screen.reply_markup.inline_keyboard for b in row))
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

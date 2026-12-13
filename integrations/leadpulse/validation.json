@@ -1,15 +1,16 @@
 {
-  "checked_on": "2026-12-12",
-  "integration_version": "0.4.0",
+  "checked_on": "2026-12-13",
+  "integration_version": "0.5.0",
   "bot_suite": {
     "result": "passed",
-    "tests": 50
+    "tests": 56
   },
   "api_suite": {
     "result": "passed",
-    "tests": 33,
+    "tests": 38,
     "database": "isolated temporary SQLite",
-    "models": "public text-to-action-assistant sources"
+    "models": "public text-to-action-assistant sources",
+    "includes": "ASGI workflow across actual bot and API"
   },
   "integration_scenarios": {
     "result": "passed",
@@ -34,15 +35,23 @@
       2
     ],
     "filters_checked": 5,
-    "filter_context_preserved": true
+    "filter_context_preserved": true,
+    "search_pages": [
+      10,
+      2
+    ],
+    "search_context_preserved": true,
+    "search_clear_verified": true,
+    "search_unicode_verified": true
   },
   "telegram_delivery": "captured test transport; no live messages",
   "paid_ai_requests": 0,
-  "source_base_commit": "ebb07f370518b9e349f36302d70ab61c9ebc3884",
+  "source_base_commit": "850cf8d85a28c3a279941fdfd9ff1e4d02a38738",
   "notes": [
     "Real companies and their willingness to pay have not been tested.",
     "Runtime databases, credentials and per-user deployment reports are excluded.",
     "Service permission tests require the installed Linux service and are run separately."
-  ]
+  ],
+  "text_to_action_ref": "b41fd85e2c55fe7572b1f2ca833e3fcd0c016388"
 }
 

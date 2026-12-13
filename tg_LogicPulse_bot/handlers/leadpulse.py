@@ -1,9 +1,12 @@
 """Private LeadPulse pilot in the existing LogicPulse bot; no AI calls."""
 import asyncio
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from html import escape
 import logging
 import os
+import secrets
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -23,12 +26,37 @@ REMINDERS = {"pending": "ожидает срока", "claimed": "проверя�
     "cancelled": "остановлено", "failed": "нужна проверка", "unknown": "доставка не подтверждена"}
 VIEWS = {"a": ("Все", "all"), "n": ("Новые", "new"), "o": ("Просроченные", "overdue"),
          "r": ("Ответили", "contacted"), "c": ("Закрытые", "closed")}
+SEARCHES = OrderedDict()
+SEARCH_TTL = 3600
 
 
 def view_suffix(view):
-    if view not in VIEWS:
+    base, separator, token = view.partition("~")
+    if base not in VIEWS or (separator and (len(token) != 8 or any(c not in "0123456789abcdef" for c in token))):
         raise ValueError("Invalid view")
     return "" if view == "a" else ":" + view
+
+
+def search_text(user, company_id, view):
+    view_suffix(view)
+    if "~" not in view:
+        return ""
+    key = (user, company_id, view.split("~", 1)[1])
+    value = SEARCHES.get(key)
+    if value is None or time.monotonic() - value[1] > SEARCH_TTL:
+        SEARCHES.pop(key, None)
+        raise LeadPulseError("Поиск устарел. Откройте /leadpulse и задайте его заново.")
+    return value[0]
+
+
+def remember_search(user, company_id, text):
+    token = secrets.token_hex(4)
+    while (user, company_id, token) in SEARCHES:
+        token = secrets.token_hex(4)
+    SEARCHES[(user, company_id, token)] = (text, time.monotonic())
+    while len(SEARCHES) > 128:
+        SEARCHES.popitem(last=False)
+    return token
 
 
 class LeadPulseError(Exception):
@@ -47,6 +75,10 @@ class CompanyInput(StatesGroup):
     name = State()
     sla = State()
     confirm = State()
+
+
+class SearchInput(StatesGroup):
+    query = State()
 
 
 async def request(method, path, user, data=None, params=None):
@@ -100,12 +132,14 @@ def card(row):
 def card_keys(row, view="a"):
     company_id, ident, version = row["company_id"], row["id"], row["version"]
     suffix = view_suffix(view)
+    def action(status):
+        code = {"contacted":"r", "won":"w", "lost":"l"}[status] if "~" in view else status
+        return f"lp:a:{company_id}:{ident}:{version}:{code}{suffix}"
     rows = []
     if row["status"] == "new":
-        rows.append([("Ответили клиенту", f"lp:a:{company_id}:{ident}:{version}:contacted{suffix}")])
+        rows.append([("Ответили клиенту", action("contacted"))])
     if row["status"] in ("new", "contacted"):
-        rows.append([("Успех", f"lp:a:{company_id}:{ident}:{version}:won{suffix}"),
-                     ("Неактуально", f"lp:a:{company_id}:{ident}:{version}:lost{suffix}")])
+        rows.append([("Успех", action("won")), ("Неактуально", action("lost"))])
     rows.append([("К обращениям", f"lp:c:{company_id}:0{suffix}")])
     return keyboard(rows)
 
@@ -140,12 +174,29 @@ async def command(message: Message, state: FSMContext):
         await message.answer(str(exc))
 
 
-@router.message(StateFilter(LeadInput, CompanyInput), Command("cancel"))
+@router.message(StateFilter(LeadInput, CompanyInput, SearchInput), Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
     if not allowed(message):
         return await deny(message)
     await state.clear()
     await message.answer("Черновик отменён. Данные не сохранены. /leadpulse")
+
+
+@router.message(StateFilter(SearchInput), ~F.text.startswith("/"))
+async def search_input(message: Message, state: FSMContext):
+    if not allowed(message):
+        return await deny(message)
+    text = (message.text or "").strip()
+    if not text or len(text) > 160:
+        return await message.answer("Введите от 1 до 160 символов: имя клиента или часть запроса. /cancel")
+    data = await state.get_data()
+    company_id, base = data["company_id"], data["search_view"]
+    token = remember_search(message.from_user.id, company_id, text)
+    await state.clear()
+    try:
+        await company_panel(message, message.from_user.id, company_id, 0, base + "~" + token)
+    except LeadPulseError as error:
+        await message.answer(str(error))
 
 
 @router.message(StateFilter(CompanyInput), ~F.text.startswith("/"))
@@ -212,18 +263,29 @@ async def preview(message, data):
 
 async def company_panel(message, user, company_id, offset, view="a"):
     suffix = view_suffix(view)
+    base = view.split("~", 1)[0]
+    query = search_text(user, company_id, view)
     params = {"offset": offset}
-    if view != "a":
-        params["view"] = VIEWS[view][1]
-    listing = await request("GET", f"/companies/{company_id}/leads", user, params=params)
+    if base != "a":
+        params["view"] = VIEWS[base][1]
+    if query:
+        listing = await request("POST", f"/companies/{company_id}/leads/search", user,
+                                {"q":query, "view":VIEWS[base][1], "offset":offset})
+    else:
+        listing = await request("GET", f"/companies/{company_id}/leads", user, params=params)
     metrics = await request("GET", f"/companies/{company_id}/metrics", user)
     create_row = [("Добавить обращение", "lp:new:" + company_id)]
     if metrics.get("demo", True):
         create_row.append(("Пример", "lp:sample:" + company_id))
     rows = [create_row]
-    tabs = [("✓ " if key == view else "") + label for key, (label, _) in VIEWS.items()]
-    filters = [(tabs[i], f"lp:c:{company_id}:0{view_suffix(key)}") for i, key in enumerate(VIEWS)]
+    token_suffix = "~" + view.split("~", 1)[1] if "~" in view else ""
+    tabs = [("✓ " if key == base else "") + label for key, (label, _) in VIEWS.items()]
+    filters = [(tabs[i], f"lp:c:{company_id}:0{view_suffix(key + token_suffix)}") for i, key in enumerate(VIEWS)]
     rows.extend([filters[:2], filters[2:4], filters[4:]])
+    search_row = [("Поиск обращений", f"lp:s:{company_id}:{view}")]
+    if query:
+        search_row.append(("Сбросить поиск", f"lp:x:{company_id}:{base}"))
+    rows.append(search_row)
     for row in listing["items"]:
         rows.append([(f"{STATUSES[row['status']]} · {row['customer'][:28]}",
                       f"lp:v:{company_id}:{row['id']}{suffix}")])
@@ -239,7 +301,9 @@ async def company_panel(message, user, company_id, offset, view="a"):
     rows.append([("Выбор компании", "lp:home")])
     if listing["items"]:
         hint = "Выберите обращение из списка или добавьте новое."
-    elif view != "a" and not listing.get("total", 0):
+    elif query and not listing.get("total", 0):
+        hint = "По этому запросу обращений нет. Измените запрос или нажмите «Сбросить поиск»."
+    elif base != "a" and not listing.get("total", 0):
         hint = "В этом фильтре обращений нет. Нажмите «Все», чтобы вернуться к общему списку."
     elif metrics["total"]:
         hint = "На этой странице обращений нет. Вернитесь назад."
@@ -248,11 +312,12 @@ async def company_panel(message, user, company_id, offset, view="a"):
                 else "Пока обращений нет — добавьте первое обращение.")
     label = "Демонстрационные данные" if metrics.get("demo", True) else "Данные пилота"
     found = listing.get("total", metrics["total"])
+    search_label = f"Поиск: {escape(query)}\n" if query else ""
     text = (f"<b>{escape(metrics['company'])}</b>\n{label}\n"
         f"Обращений: {metrics['total']} · новых: {metrics['new']} · просрочено: {metrics['overdue']}\n"
         f"Отметили ответ: {metrics['responded']} · в срок: {metrics['within_sla']}\n"
         f"Успех: {metrics['won']} · напоминания требуют проверки: {metrics['reminders_need_review']}\n"
-        f"Счётчики компании — за всё время.\nФильтр: {VIEWS[view][0]} · найдено: {found}\n\n"
+        f"Счётчики компании — за всё время.\n{search_label}Фильтр: {VIEWS[base][0]} · найдено: {found}\n\n"
         + hint)
     await message.answer(text, reply_markup=keyboard(rows), parse_mode="HTML")
 
@@ -325,6 +390,20 @@ async def callback(query: CallbackQuery, state: FSMContext):
             view_suffix(view)
             await state.clear()
             await company_panel(query.message, user, parts[2], int(parts[3]), view)
+        elif action == "s":
+            view = parts[3]
+            search_text(user, parts[2], view)
+            await request("GET", f"/companies/{parts[2]}/metrics", user)
+            await state.clear()
+            await state.update_data(company_id=parts[2], search_view=view.split("~", 1)[0])
+            await state.set_state(SearchInput.query)
+            await query.message.answer("Введите имя клиента или часть текста заявки — от 1 до 160 символов. Отмена: /cancel.")
+        elif action == "x":
+            view = parts[3]
+            if view not in VIEWS:
+                raise ValueError("Invalid view")
+            await state.clear()
+            await company_panel(query.message, user, parts[2], 0, view)
         elif action == "r":
             await state.clear()
             await summary(query.message, user, parts[2], int(parts[3]))
@@ -359,14 +438,14 @@ async def callback(query: CallbackQuery, state: FSMContext):
             await query.message.answer(card(row), reply_markup=card_keys(row), parse_mode="HTML")
         elif action == "v":
             view = parts[4] if len(parts) > 4 else "a"
-            view_suffix(view)
+            search_text(user, parts[2], view)
             row = await request("GET", f"/companies/{parts[2]}/leads/{parts[3]}", user)
             await query.message.answer(card(row), reply_markup=card_keys(row, view), parse_mode="HTML")
         elif action == "a":
             view = parts[6] if len(parts) > 6 else "a"
-            view_suffix(view)
+            search_text(user, parts[2], view)
             row = await request("PATCH", f"/companies/{parts[2]}/leads/{parts[3]}", user,
-                {"expected_version": int(parts[4]), "status": parts[5]})
+                {"expected_version": int(parts[4]), "status": {"r":"contacted", "w":"won", "l":"lost"}.get(parts[5],parts[5])})
             await query.message.answer(card(row), reply_markup=card_keys(row, view), parse_mode="HTML")
     except (LeadPulseError, ValueError, IndexError) as exc:
         await query.message.answer(str(exc) if isinstance(exc, LeadPulseError) else "Кнопка устарела. Откройте /leadpulse.")
