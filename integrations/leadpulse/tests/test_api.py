@@ -559,7 +559,7 @@ class LeadPulseTests(unittest.TestCase):
         import time
         body={"expected_version":version,"operation_id":key,
               "due_at":time.time()+3600,"action":"Уточнить решение клиента",**changes}
-        path=f"/companies/repair/leads/{row['id']}/next-contact"
+        path=f"/companies/{row['company_id']}/leads/{row['id']}/next-contact"
         response=self.call("PUT",path,body)
         return path,body,response
 
@@ -770,6 +770,59 @@ class LeadPulseTests(unittest.TestCase):
             self.assertEqual(db.scalar(select(func.count()).select_from(api.LeadNote)),1)
             self.assertEqual(db.get(api.Lead,row['id']).version,3)
 
+    def test_agenda_uses_moscow_midnight_and_disjoint_time_boundaries(self):
+        from datetime import datetime
+        now=datetime.fromisoformat('2026-12-18T21:15:00+00:00').timestamp()
+        end=datetime.fromisoformat('2026-12-19T21:00:00+00:00').timestamp()
+        stamps=[now-1,now,now+1,end-1,end]
+        ids=[]
+        for i,stamp in enumerate(stamps):
+            row=self.create(key=f'agenda:{i}');self.schedule_contact(row)
+            with SessionLocal() as db:
+                db.get(api.NextContact,row['id']).due_at=stamp;db.commit()
+            ids.append(row['id'])
+        with patch.object(api.time,'time',return_value=now):
+            today=self.call('GET','/agenda').json();overdue=self.call('GET','/agenda?view=overdue').json()
+        self.assertEqual(today['day_end'],end)
+        self.assertEqual([x['id'] for x in today['items']],ids[1:4])
+        self.assertEqual([x['id'] for x in overdue['items']],ids[:1])
+
+    def test_agenda_combines_owned_companies_but_excludes_foreign_and_inactive_plans(self):
+        rows=[]
+        for i in range(7):
+            row=self.create(company='video' if i==0 else 'repair',key=f'agenda-state:{i}')
+            self.schedule_contact(row);rows.append(row)
+        with SessionLocal() as db:
+            for i,row in enumerate(rows):
+                db.get(api.NextContact,row['id']).due_at=1
+                if i==2:db.get(api.NextContact,row['id']).state='completed'
+                if i==3:db.get(api.NextContact,row['id']).state='cancelled'
+                if i==4:db.get(api.Lead,row['id']).status='lost'
+                if i==5:
+                    db.get(api.NextContact,row['id']).company_id='private'
+                    db.get(api.Lead,row['id']).company_id='private'
+                if i==6:db.get(api.NextContact,row['id']).company_id='video'
+            db.commit()
+        response=self.call('GET','/agenda?view=overdue').json()
+        self.assertEqual({x['id'] for x in response['items']},{x['id'] for x in rows[:2]})
+        self.assertTrue(all(x['company_demo'] for x in response['items']))
+        self.assertEqual(self.call('GET','/agenda?view=overdue',user=555).json()['items'],[])
+
+    def test_agenda_paginates_in_time_order_and_validates_input(self):
+        for i in range(12):
+            row=self.create(key=f'agenda-page:{i}');self.schedule_contact(row)
+            with SessionLocal() as db:
+                db.get(api.NextContact,row['id']).due_at=12-i;db.commit()
+        first=self.call('GET','/agenda?view=overdue').json()
+        second=self.call('GET','/agenda?view=overdue&offset=10').json()
+        self.assertEqual((first['total'],len(first['items']),first['has_more']),(12,10,True))
+        self.assertEqual((len(second['items']),second['has_more']),(2,False))
+        self.assertEqual([x['next_contact']['due_at'] for x in first['items']+second['items']],list(range(1,13)))
+        for query in ('view=all','offset=-1','offset=1000001'):
+            self.assertEqual(self.call('GET','/agenda?'+query).status_code,422)
+        response=self.client.get(PREFIX+'/agenda',headers={'X-Telegram-User-Id':str(OWNER)})
+        self.assertEqual(response.status_code,403)
+
     def test_crm_bot_flow_uses_real_api_and_isolated_sqlite(self):
         import asyncio,time
         from datetime import datetime,timedelta,timezone
@@ -823,6 +876,12 @@ class LeadPulseTests(unittest.TestCase):
                 self.assertIn('Следующий контакт:',screen.text)
                 with SessionLocal() as db:
                     db.get(api.NextContact,row['id']).due_at=1;db.commit()
+                overview=await feed(data='lp:g:overdue:0')
+                self.assertIn('Контактов: 1',overview.text)
+                open_card=next(b.callback_data for bs in overview.reply_markup.inline_keyboard for b in bs
+                               if b.callback_data.startswith('lp:e:'))
+                screen=await feed(data=open_card)
+                self.assertIn('Следующий контакт:',screen.text)
                 before=len([m for m in session.calls if isinstance(m,SendMessage)])
                 await module.notify_contacts_once(bot)
                 await module.notify_contacts_once(bot)
@@ -832,6 +891,7 @@ class LeadPulseTests(unittest.TestCase):
                 screen=await feed(data=button(confirmation,'Подтвердить контакт'))
                 self.assertNotIn('Следующий контакт:',screen.text)
                 self.assertEqual(self.search('',view='followup').json()['total'],0)
+                self.assertEqual(self.call('GET','/agenda?view=overdue').json()['total'],0)
                 detail=self.call('GET',path).json()
                 self.assertEqual(detail['status'],'in_progress')
                 self.assertIsNone(detail['responded_at'])

@@ -211,7 +211,8 @@ def card_keys(row, view="a"):
 
 async def panel(message, user):
     data = await request("GET", "/companies", user)
-    rows = []
+    rows = [[("Контакты на сегодня", "lp:g:today:0")],
+            [("Просроченные контакты", "lp:g:overdue:0")]]
     for c in data["items"]:
         name = c["name"]
         if c["demo"]:
@@ -221,11 +222,43 @@ async def panel(message, user):
         rows.append([(name[:52], "lp:c:" + c["id"] + ":0")])
     if data.get("can_create"):
         rows.append([("Добавить компанию", "lp:company-new")])
-    await message.answer("<b>LeadPulse</b>\nВыберите компанию.\n"
+    await message.answer("<b>LeadPulse</b>\nВыберите компанию или откройте контакты.\n"
         "Демо — тестовые данные; пилот — отдельный кабинет для ваших обращений. "
         "Доступ остаётся только у владельца. Внешним клиентам сообщения не отправляются.",
         reply_markup=keyboard(rows),
         parse_mode="HTML")
+
+
+async def agenda_panel(message, user, view, offset):
+    if view not in ("today", "overdue") or not 0 <= offset <= 1_000_000:
+        raise ValueError("Invalid agenda page")
+    data = await request("GET", "/agenda", user, params={"view":view, "offset":offset})
+    title = "Контакты на сегодня" if view == "today" else "Просроченные контакты"
+    period = ("Предстоящие до конца дня по Москве." if view == "today"
+              else "Срок контакта уже прошёл; выполненные планы скрыты.")
+    rows = [[("Сегодня", "lp:g:today:0"), ("Просроченные", "lp:g:overdue:0")]]
+    for row in data["items"]:
+        name = row["company_name"]
+        if row["company_demo"] and not name.startswith("Демо"):
+            name = "Демо · " + name
+        due = datetime.fromtimestamp(row["next_contact"]["due_at"], timezone(timedelta(hours=3)))
+        label = f"{due:%d.%m %H:%M} · {name[:18]} · {row['customer'][:20]}"
+        context = remember_card(row, "a")
+        rows.append([(label, f"lp:e:{context}:card")])
+    navigation = []
+    if offset:
+        navigation.append(("Назад", f"lp:g:{view}:{max(0,offset-10)}"))
+    if data["has_more"]:
+        navigation.append(("Далее", f"lp:g:{view}:{offset+10}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([("Обновить", f"lp:g:{view}:{offset}"), ("Компании", "lp:home")])
+    hint = ("Выберите контакт, чтобы открыть актуальную карточку заявки." if data["items"] else
+            "На этой странице контактов нет. Вернитесь назад." if data["total"] else
+            "Предстоящих контактов на сегодня нет." if view == "today" else "Просроченных контактов нет.")
+    await message.answer(f"<b>LeadPulse · {title}</b>\nВсе ваши компании · МСК\n{period}\n"
+        f"Контактов: {data['total']} · обновлено {deadline(data['as_of'])}\n\n{hint}",
+        parse_mode="HTML", reply_markup=keyboard(rows))
 
 
 @router.message(Command("leadpulse"))
@@ -580,6 +613,9 @@ async def callback(query: CallbackQuery, state: FSMContext):
         if action == "home":
             await state.clear()
             await panel(query.message, user)
+        elif action == "g":
+            await state.clear()
+            await agenda_panel(query.message, user, parts[2], int(parts[3]))
         elif action == "e":
             await edit_action(query,state,parts[2],parts[3])
         elif action in ("edit-save","edit-cancel"):

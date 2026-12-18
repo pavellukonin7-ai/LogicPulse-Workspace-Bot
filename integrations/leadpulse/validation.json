@@ -1,13 +1,13 @@
 {
   "checked_on": "2026-12-18",
-  "integration_version": "0.7.0",
+  "integration_version": "0.8.0",
   "bot_suite": {
     "result": "passed",
-    "tests": 65
+    "tests": 67
   },
   "api_suite": {
     "result": "passed",
-    "tests": 59,
+    "tests": 62,
     "database": "isolated temporary SQLite",
     "models": "pinned public Text-to-Action sources",
     "api_dependency_versions": {
@@ -30,12 +30,16 @@
     "completion does not acknowledge first response or close lead",
     "completed plans excluded from active contacts",
     "stale completion cannot finish a rescheduled plan",
-    "repeated completion after restart or new plan is idempotent"
+    "repeated completion after restart or new plan is idempotent",
+    "cross-company contact agenda respects actor scope",
+    "disjoint upcoming-today and overdue lists with Moscow midnight",
+    "agenda excludes completed, cancelled and closed records",
+    "time-ordered pagination and short callbacks open current card"
   ],
-  "telegram_delivery": "0.7.0 captured test transport; no live messages",
-  "production_deployment": "installed 2026-12-18; post-install service, health, access and runtime hashes verified",
+  "telegram_delivery": "0.8.0 captured test transport; no live messages",
+  "production_deployment": "candidate; see server qa evidence after installation",
   "paid_ai_requests": 0,
-  "source_base_commit": "18020958ef3f4a52bccbefd81bb38e3749f2dca4",
+  "source_base_commit": "500da3b1f8b1dc54b70cd9d1620da51462f89534",
   "text_to_action_ref": "b41fd85e2c55fe7572b1f2ca833e3fcd0c016388",
   "notes": [
     "Runtime databases, credentials and client messages are excluded.",
@@ -45,15 +49,5 @@
     "version": "0.6.0",
     "date": "2026-12-18",
     "status": "owner confirmed receipt in Telegram"
-  },
-  "server_api_suite": {
-    "result": "passed",
-    "tests": 59,
-    "network": "none",
-    "database": "ephemeral temporary SQLite",
-    "api_dependency_versions": {
-      "FastAPI": "0.140.6",
-      "SQLAlchemy": "2.0.51"
-    }
   }
 }

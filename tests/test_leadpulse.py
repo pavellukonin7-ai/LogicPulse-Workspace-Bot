@@ -94,6 +94,10 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_command_and_foreign_private_or_group_denied(self):
         await self.feed(text="/leadpulse")
         self.assertEqual(len(self.api_calls),1)
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        labels=[b.text for buttons in screen.reply_markup.inline_keyboard for b in buttons]
+        self.assertIn('Контакты на сегодня',labels)
+        self.assertIn('Просроченные контакты',labels)
         await self.feed(text="/leadpulse",user=99)
         await self.feed(text="/leadpulse",group=True)
         self.assertEqual(len(self.api_calls),1)
@@ -555,6 +559,41 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         labels=[b.text for bs in send.call_args.kwargs['reply_markup'].inline_keyboard for b in bs]
         self.assertIn('Связались',labels)
         self.assertEqual(self.module.request.await_args.args[3]['outcome'],'sent')
+
+    async def test_agenda_opens_current_card_with_short_callbacks_and_pagination(self):
+        row={**self.followup_row(),'company_name':'Демо: ремонт','company_demo':True}
+        self.module.request=AsyncMock(side_effect=[
+            {'items':[row],'total':12,'has_more':True,'as_of':2000000000},row])
+        await self.feed(data='lp:g:overdue:0')
+        self.assertEqual(self.module.request.await_args.kwargs['params'],{'view':'overdue','offset':0})
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn('Просроченные контакты',screen.text)
+        buttons=[b for bs in screen.reply_markup.inline_keyboard for b in bs]
+        self.assertIn('Далее',[b.text for b in buttons])
+        self.assertTrue(any('Демо: ремонт' in b.text for b in buttons))
+        for b in buttons:self.assertLessEqual(len(b.callback_data.encode()),64)
+        open_card=next(b.callback_data for b in buttons if b.callback_data.startswith('lp:e:'))
+        await self.feed(data=open_card)
+        self.assertEqual(self.module.request.await_args.args[:2],('GET',f"/companies/{row['company_id']}/leads/{row['id']}"))
+        card=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn('&lt;Клиент&gt;',card.text)
+        self.assertIn('Связались',[b.text for bs in card.reply_markup.inline_keyboard for b in bs])
+
+    async def test_agenda_empty_page_and_invalid_or_foreign_callbacks(self):
+        self.module.request=AsyncMock(return_value={'items':[],'total':0,'has_more':False,'as_of':2000000000})
+        await self.feed(data='lp:g:today:0')
+        self.assertIn('Предстоящих контактов на сегодня нет.',[c for c in self.session.calls if isinstance(c,SendMessage)][-1].text)
+        self.module.request.return_value={'items':[],'total':12,'has_more':False,'as_of':2000000000}
+        await self.feed(data='lp:g:overdue:20')
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn('На этой странице',screen.text)
+        self.assertTrue(any(b.callback_data=='lp:g:overdue:10' for bs in screen.reply_markup.inline_keyboard for b in bs))
+        self.module.request.reset_mock()
+        for data in ('lp:g:all:0','lp:g:today:-1','lp:g:today:1000001','lp:g:today:invalid'):
+            await self.feed(data=data)
+        await self.feed(data='lp:g:today:0',user=99)
+        await self.feed(data='lp:g:today:0',group=True)
+        self.module.request.assert_not_awaited()
 
     async def test_uncertain_contact_delivery_has_one_attempt_and_no_customer_send(self):
         row=self.followup_row()

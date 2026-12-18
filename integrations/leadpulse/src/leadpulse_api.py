@@ -220,6 +220,27 @@ class CompleteContact(BaseModel):
     operation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
 
 
+@router.get("/agenda")
+def agenda(view: Literal["today", "overdue"] = "today",
+           offset: int = Query(default=0, ge=0, le=1_000_000),
+           user: int = Depends(actor), db: Session = Depends(get_db)):
+    now = time.time()
+    day_end = (datetime.fromtimestamp(now, timezone(timedelta(hours=3)))
+        .replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()
+    query = select(Lead, NextContact, Company).join(NextContact, NextContact.lead_id == Lead.id).join(
+        Company, Company.id == Lead.company_id).where(
+        Company.owner_id == user, NextContact.company_id == Company.id,
+        Lead.status.notin_(("won", "lost")), NextContact.state.notin_(("cancelled", "completed")))
+    query = (query.where(NextContact.due_at >= now, NextContact.due_at < day_end)
+             if view == "today" else query.where(NextContact.due_at < now))
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    rows = db.execute(query.order_by(NextContact.due_at, Lead.id).offset(offset).limit(11)).all()
+    return {"view":view, "as_of":now, "day_end":day_end, "total":total, "has_more":len(rows)>10,
+        "items":[{**render(row), "next_contact":contact_json(contact),
+                  "company_name":scope.name, "company_demo":scope.demo}
+                 for row, contact, scope in rows[:10]]}
+
+
 @router.get("/companies")
 def list_companies(user: int = Depends(actor), db: Session = Depends(get_db)):
     return {"can_create": can_create_company(user), "items": [render_company(c)
