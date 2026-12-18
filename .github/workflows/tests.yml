@@ -34,3 +34,28 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s tests -v
 
+  leadpulse-api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out pinned Text-to-Action models
+        uses: actions/checkout@v4
+        with:
+          repository: pavellukonin7-ai/text-to-action-assistant
+          ref: b41fd85e2c55fe7572b1f2ca833e3fcd0c016388
+          path: .test-text-to-action
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install bot and API dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -r .test-text-to-action/requirements.txt
+      - name: Test real API and bot against isolated SQLite
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.test-text-to-action
+          AI_PROVIDER: mock
+        run: python integrations/leadpulse/tests/test_api.py
+
+

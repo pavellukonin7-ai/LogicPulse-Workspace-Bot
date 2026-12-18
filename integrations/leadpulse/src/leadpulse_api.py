@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -56,6 +57,41 @@ class Event(Base):
     actor_id: Mapped[int] = mapped_column(BigInteger)
     action: Mapped[str] = mapped_column(String(40))
     at: Mapped[float] = mapped_column(Float)
+
+
+class LeadNote(Base):
+    __tablename__ = "leadpulse_notes"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    lead_id: Mapped[str] = mapped_column(String(32), index=True)
+    company_id: Mapped[str] = mapped_column(String(40), index=True)
+    actor_id: Mapped[int] = mapped_column(BigInteger)
+    text: Mapped[str] = mapped_column(Text)
+    at: Mapped[float] = mapped_column(Float)
+
+
+class NextContact(Base):
+    __tablename__ = "leadpulse_next_contacts"
+    lead_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(40), index=True)
+    due_at: Mapped[float] = mapped_column(Float, index=True)
+    action: Mapped[str] = mapped_column(Text)
+    operation_id: Mapped[str] = mapped_column(String(32))
+    payload_digest: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(16), default="pending")
+    token: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    attempted_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+def contact_json(row):
+    if not row or row.state in ("cancelled", "completed"):
+        return None
+    return {"due_at":row.due_at,"action":row.action,"state":row.state,
+            "operation_id":row.operation_id}
+
+
+def render_detail(row, db):
+    return {**render(row),"next_contact":contact_json(db.get(NextContact,row.id)),
+        "note_count":db.scalar(select(func.count()).select_from(LeadNote).where(LeadNote.lead_id==row.id))}
 
 
 def authorize(authorization: str = Header(default="")):
@@ -115,10 +151,11 @@ def render(row: Lead):
 def sync_tasks(db: Session, scope: Company):
     # Task completion is the operator's acknowledgement, not proof of customer delivery.
     rows = db.scalars(select(Lead).join(Task, Task.id == Lead.task_id).where(
-        Lead.company_id == scope.id, Lead.status == "new", Task.status == "done")).all()
+        Lead.company_id == scope.id, Lead.responded_at.is_(None),
+        Lead.status.in_(("new", "in_progress", "waiting")), Task.status == "done")).all()
     for row in rows:
-        result = db.execute(update(Lead).where(Lead.id == row.id, Lead.status == "new",
-            Lead.version == row.version).values(status="contacted", responded_at=time.time(),
+        result = db.execute(update(Lead).where(Lead.id == row.id, Lead.responded_at.is_(None),
+            Lead.version == row.version).values(status="contacted" if row.status == "new" else row.status, responded_at=time.time(),
             version=row.version + 1, reminder_state="cancelled"), execution_options={"synchronize_session": False})
         if result.rowcount:
             event(db, row, scope.owner_id, "task_completed")
@@ -154,13 +191,54 @@ class NewLead(BaseModel):
 class ChangeStatus(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_version: int = Field(ge=1)
-    status: Literal["contacted", "won", "lost"]
+    status: Literal["contacted", "in_progress", "waiting", "won", "lost"]
+
+
+class NewNote(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    expected_version: int = Field(ge=1)
+    text: str = Field(min_length=1, max_length=1000)
+
+
+class SetNextContact(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    expected_version: int = Field(ge=1)
+    operation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    due_at: float | None = Field(allow_inf_nan=False, strict=True)
+    action: str = Field(default="", max_length=300)
 
 
 class ReminderResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
     token: str = Field(pattern=r"^[a-f0-9]{32}$")
     outcome: Literal["sent", "failed", "unknown", "cancelled"]
+
+
+class CompleteContact(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_version: int = Field(ge=1)
+    operation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+@router.get("/agenda")
+def agenda(view: Literal["today", "overdue"] = "today",
+           offset: int = Query(default=0, ge=0, le=1_000_000),
+           user: int = Depends(actor), db: Session = Depends(get_db)):
+    now = time.time()
+    day_end = (datetime.fromtimestamp(now, timezone(timedelta(hours=3)))
+        .replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()
+    query = select(Lead, NextContact, Company).join(NextContact, NextContact.lead_id == Lead.id).join(
+        Company, Company.id == Lead.company_id).where(
+        Company.owner_id == user, NextContact.company_id == Company.id,
+        Lead.status.notin_(("won", "lost")), NextContact.state.notin_(("cancelled", "completed")))
+    query = (query.where(NextContact.due_at >= now, NextContact.due_at < day_end)
+             if view == "today" else query.where(NextContact.due_at < now))
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    rows = db.execute(query.order_by(NextContact.due_at, Lead.id).offset(offset).limit(11)).all()
+    return {"view":view, "as_of":now, "day_end":day_end, "total":total, "has_more":len(rows)>10,
+        "items":[{**render(row), "next_contact":contact_json(contact),
+                  "company_name":scope.name, "company_demo":scope.demo}
+                 for row, contact, scope in rows[:10]]}
 
 
 @router.get("/companies")
@@ -243,7 +321,7 @@ def create(company_id: str, payload: NewLead, user: int = Depends(actor), db: Se
 
 @router.get("/companies/{company_id}/leads")
 def listing(company_id: str, offset: int = 0,
-            view: Literal["all", "new", "overdue", "contacted", "closed"] = "all",
+            view: Literal["all", "new", "overdue", "contacted", "closed", "in_progress", "waiting", "followup"] = "all",
             q: str = Query(default="", max_length=160),
             user: int = Depends(actor), db: Session = Depends(get_db)):
     scope = company(db, company_id, user)
@@ -252,13 +330,17 @@ def listing(company_id: str, offset: int = 0,
     sync_tasks(db, scope)
     query = select(Lead).where(Lead.company_id == company_id)
     if view == "new":
-        query = query.where(Lead.status == "new")
+        query = query.where(Lead.responded_at.is_(None), Lead.status.in_(("new", "in_progress", "waiting")))
     elif view == "overdue":
-        query = query.where(Lead.status == "new", Lead.due_at <= time.time())
-    elif view == "contacted":
-        query = query.where(Lead.status == "contacted")
+        query = query.where(Lead.responded_at.is_(None), Lead.status.in_(("new", "in_progress", "waiting")), Lead.due_at <= time.time())
+    elif view in ("contacted", "in_progress", "waiting"):
+        query = query.where(Lead.status == view)
     elif view == "closed":
         query = query.where(Lead.status.in_(("won", "lost")))
+    elif view == "followup":
+        query=query.join(NextContact,NextContact.lead_id==Lead.id).where(
+            NextContact.company_id==company_id,NextContact.state.notin_(("cancelled","completed")),
+            Lead.status.notin_(("won","lost")))
     needle = q.strip().casefold()
     if needle:
         connection = db.connection()
@@ -272,7 +354,8 @@ def listing(company_id: str, offset: int = 0,
             func.instr(func.leadpulse_casefold(Lead.customer), needle) > 0,
             func.instr(func.leadpulse_casefold(Lead.request), needle) > 0))
     total = db.scalar(select(func.count()).select_from(query.subquery()))
-    rows = db.scalars(query.order_by(Lead.created_at.desc(), Lead.id).offset(offset).limit(11)).all()
+    order = (NextContact.due_at,Lead.id) if view == "followup" else (Lead.created_at.desc(),Lead.id)
+    rows = db.scalars(query.order_by(*order).offset(offset).limit(11)).all()
     return {"items": [render(row) for row in rows[:10]], "has_more": len(rows) > 10,
             "total": total, "view": view}
 
@@ -280,7 +363,7 @@ def listing(company_id: str, offset: int = 0,
 class SearchLeads(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     q: str = Field(default="", max_length=160)
-    view: Literal["all", "new", "overdue", "contacted", "closed"] = "all"
+    view: Literal["all", "new", "overdue", "contacted", "closed", "in_progress", "waiting", "followup"] = "all"
     offset: int = Field(default=0, ge=0)
 
 
@@ -295,7 +378,7 @@ def search_leads(company_id: str, payload: SearchLeads,
 def detail(company_id: str, lead_id: str, user: int = Depends(actor), db: Session = Depends(get_db)):
     scope = company(db, company_id, user)
     sync_tasks(db, scope)
-    return render(lead(db, company_id, lead_id, user))
+    return render_detail(lead(db, company_id, lead_id, user), db)
 
 
 @router.patch("/companies/{company_id}/leads/{lead_id}")
@@ -303,10 +386,12 @@ def change(company_id: str, lead_id: str, payload: ChangeStatus,
            user: int = Depends(actor), db: Session = Depends(get_db)):
     row = lead(db, company_id, lead_id, user)
     if row.status == payload.status:
-        return render(row)
+        return render_detail(row, db)
     if row.version != payload.expected_version or row.status in ("won", "lost"):
         raise HTTPException(409, "Card changed; refresh it")
-    values = {"status": payload.status, "version": row.version + 1, "reminder_state": "cancelled"}
+    values = {"status": payload.status, "version": row.version + 1}
+    if payload.status in ("contacted", "won", "lost"):
+        values["reminder_state"] = "cancelled"
     if payload.status in ("contacted", "won") and row.responded_at is None:
         values["responded_at"] = time.time()
     result = db.execute(update(Lead).where(Lead.id == row.id, Lead.version == row.version)
@@ -318,11 +403,122 @@ def change(company_id: str, lead_id: str, payload: ChangeStatus,
     if not task:
         db.rollback()
         raise HTTPException(409, "Linked task missing")
-    task.status = "done"
+    if payload.status in ("contacted", "won", "lost"):
+        task.status = "done"
+    if payload.status in ("won", "lost"):
+        followup = db.get(NextContact,row.id)
+        if followup:
+            followup.state = "cancelled"
     event(db, row, user, payload.status)
     db.commit()
     db.refresh(row)
-    return render(row)
+    return render_detail(row, db)
+
+
+@router.put("/companies/{company_id}/leads/{lead_id}/next-contact")
+def set_next_contact(company_id: str, lead_id: str, payload: SetNextContact,
+                     user: int = Depends(actor), db: Session = Depends(get_db)):
+    row=lead(db,company_id,lead_id,user)
+    previous=db.get(NextContact,row.id)
+    digest=hashlib.sha256(json.dumps({"due_at":payload.due_at,"action":payload.action},sort_keys=True).encode()).hexdigest()
+    if previous and previous.operation_id == payload.operation_id:
+        if previous.payload_digest != digest:
+            raise HTTPException(409,"Contact operation changed")
+        return render_detail(row,db)
+    if row.status in ("won","lost"):
+        raise HTTPException(409,"Closed card cannot schedule a contact")
+    if payload.due_at is not None and (not payload.action or not time.time() < payload.due_at <= time.time()+366*86400):
+        raise HTTPException(422,"Use a future date within one year and a contact action")
+    if payload.due_at is None and payload.action:
+        raise HTTPException(422,"Clearing a contact requires an empty action")
+    result=db.execute(update(Lead).where(Lead.id==row.id,Lead.version==payload.expected_version)
+        .values(version=Lead.version+1),execution_options={"synchronize_session":False})
+    if not result.rowcount:
+        db.rollback()
+        raise HTTPException(409,"Card changed; refresh it")
+    if not previous:
+        previous=NextContact(lead_id=row.id,company_id=company_id)
+        db.add(previous)
+    previous.due_at=payload.due_at or 0
+    previous.action=payload.action
+    previous.operation_id=payload.operation_id
+    previous.payload_digest=digest
+    previous.state="pending" if payload.due_at is not None else "cancelled"
+    previous.token=None
+    previous.attempted_at=None
+    event(db,row,user,"contact_planned" if payload.due_at is not None else "contact_cleared")
+    db.commit()
+    db.refresh(row)
+    return render_detail(row,db)
+
+
+@router.post("/companies/{company_id}/leads/{lead_id}/next-contact/complete")
+def complete_contact(company_id: str, lead_id: str, payload: CompleteContact,
+                     user: int = Depends(actor), db: Session = Depends(get_db)):
+    row = lead(db, company_id, lead_id, user)
+    completion_id = uuid5(NAMESPACE_URL, f"leadpulse:contact-complete:{lead_id}:{payload.operation_id}").hex
+    if db.get(Event, completion_id):
+        return render_detail(row, db)
+    contact = db.get(NextContact, lead_id)
+    if (row.status in ("won", "lost") or not contact or
+            contact.company_id != company_id or contact.operation_id != payload.operation_id or
+            contact.state in ("cancelled", "completed")):
+        raise HTTPException(409, "Contact changed; refresh it")
+    result = db.execute(update(Lead).where(Lead.id == lead_id,
+        Lead.version == payload.expected_version).values(version=Lead.version + 1),
+        execution_options={"synchronize_session":False})
+    if not result.rowcount:
+        db.rollback()
+        raise HTTPException(409, "Card changed; refresh it")
+    planned = datetime.fromtimestamp(contact.due_at, timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M МСК")
+    contact.state = "completed"
+    db.add(LeadNote(id=uuid4().hex, lead_id=lead_id, company_id=company_id, actor_id=user,
+        text=f"Контакт выполнен. План: {planned}\n{contact.action}", at=time.time()))
+    db.add(Event(id=completion_id, lead_id=lead_id, actor_id=user,
+        action="contact_completed", at=time.time()))
+    db.commit()
+    db.refresh(row)
+    return render_detail(row, db)
+
+
+@router.put("/companies/{company_id}/leads/{lead_id}/notes/{note_id}")
+def add_note(company_id: str, lead_id: str, payload: NewNote,
+             note_id: str = ApiPath(pattern=r"^[a-f0-9]{32}$"),
+             user: int = Depends(actor), db: Session = Depends(get_db)):
+    row = lead(db, company_id, lead_id, user)
+    previous = db.get(LeadNote, note_id)
+    if previous:
+        if (previous.lead_id, previous.company_id, previous.actor_id, previous.text) != (
+                lead_id, company_id, user, payload.text):
+            raise HTTPException(409, "Note ID already used")
+        return {"already_created": True, "version": row.version}
+    result = db.execute(update(Lead).where(Lead.id == row.id,
+        Lead.version == payload.expected_version).values(version=Lead.version + 1),
+        execution_options={"synchronize_session":False})
+    if not result.rowcount:
+        db.rollback()
+        raise HTTPException(409, "Card changed; refresh it")
+    db.add(LeadNote(id=note_id, lead_id=row.id, company_id=company_id,
+                    actor_id=user, text=payload.text, at=time.time()))
+    event(db,row,user,"note_added")
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "Note changed; refresh it")
+    return {"already_created":False,"version":payload.expected_version+1}
+
+
+@router.get("/companies/{company_id}/leads/{lead_id}/notes")
+def notes(company_id: str, lead_id: str, offset: int = Query(default=0, ge=0),
+          user: int = Depends(actor), db: Session = Depends(get_db)):
+    lead(db,company_id,lead_id,user)
+    query = select(LeadNote).where(LeadNote.lead_id == lead_id,
+                                    LeadNote.company_id == company_id)
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    rows = db.scalars(query.order_by(LeadNote.at.desc(),LeadNote.id).offset(offset).limit(4)).all()
+    return {"total":total,"has_more":len(rows)>3,"items":[
+        {"id":n.id,"text":n.text,"at":n.at} for n in rows[:3]]}
 
 
 @router.get("/companies/{company_id}/metrics")
@@ -337,16 +533,67 @@ def metrics(company_id: str, days: int | None = Query(default=None, ge=1, le=90)
         query = query.where(Lead.created_at >= since, Lead.created_at <= now)
     rows = db.scalars(query).all()
     responded = [row for row in rows if row.responded_at is not None]
+    contacts = db.scalars(select(NextContact).where(NextContact.company_id==company_id,
+        NextContact.lead_id.in_([row.id for row in rows]))).all()
     return {"company": scope.name, "demo": scope.demo, "total": len(rows),
         "period_days": days, "period_from": since, "period_to": now,
-        "new": sum(row.status == "new" for row in rows),
-        "overdue": sum(row.status == "new" and row.due_at <= now for row in rows),
+        "new": sum(row.responded_at is None and row.status in ("new", "in_progress", "waiting") for row in rows),
+        "overdue": sum(row.responded_at is None and row.status in ("new", "in_progress", "waiting") and row.due_at <= now for row in rows),
         "responded": len(responded), "within_sla": sum(row.responded_at <= row.due_at for row in responded),
         "mean_response_minutes": round(sum((row.responded_at-row.created_at)/60 for row in responded)/len(responded), 1) if responded else None,
         "won": sum(row.status == "won" for row in rows),
         "lost": sum(row.status == "lost" for row in rows),
+        "contact_reminders_need_review":sum(c.state in ("failed","unknown") or
+            (c.state=="claimed" and now-(c.attempted_at or now)>120) for c in contacts),
         "reminders_need_review": sum(row.reminder_state in ("failed", "unknown") or
             (row.reminder_state == "claimed" and now-(row.reminder_at or now)>120) for row in rows)}
+
+
+@router.post("/next-contacts/claim")
+def claim_contacts(user: int = Depends(actor), db: Session = Depends(get_db)):
+    rows=db.scalars(select(NextContact).join(Lead,Lead.id==NextContact.lead_id)
+        .join(Company,Company.id==NextContact.company_id).where(
+        Company.owner_id==user,Lead.company_id==NextContact.company_id,
+        Lead.status.notin_(("won","lost")),NextContact.state=="pending",
+        NextContact.due_at<=time.time()).order_by(NextContact.due_at).limit(20)).all()
+    items=[]
+    for row in rows:
+        token=uuid4().hex
+        result=db.execute(update(NextContact).where(NextContact.lead_id==row.lead_id,
+            NextContact.operation_id==row.operation_id,NextContact.state=="pending")
+            .values(state="claimed",token=token,attempted_at=time.time()),
+            execution_options={"synchronize_session":False})
+        if result.rowcount:
+            db.refresh(row)
+            item=lead(db,row.company_id,row.lead_id,user)
+            event(db,item,user,"contact_reminder_claimed")
+            items.append({"lead":render(item),"contact":contact_json(row),"token":token,"chat_id":user})
+    db.commit()
+    return {"items":items}
+
+
+@router.get("/companies/{company_id}/leads/{lead_id}/next-contact-ready")
+def contact_ready(company_id: str,lead_id: str,token: str,
+                  user: int=Depends(actor),db: Session=Depends(get_db)):
+    row=lead(db,company_id,lead_id,user)
+    contact=db.get(NextContact,row.id)
+    return {"active":bool(row.status not in ("won","lost") and contact and
+        contact.state=="claimed" and contact.token==token)}
+
+
+@router.post("/companies/{company_id}/leads/{lead_id}/next-contact-result")
+def contact_result(company_id: str,lead_id: str,payload: ReminderResult,
+                   user: int=Depends(actor),db: Session=Depends(get_db)):
+    row=lead(db,company_id,lead_id,user)
+    contact=db.get(NextContact,row.id)
+    if not contact or contact.token!=payload.token:
+        raise HTTPException(409,"Contact reminder changed")
+    if contact.state!="claimed":
+        return {"state":contact.state}
+    contact.state=payload.outcome if row.status not in ("won","lost") else "cancelled"
+    event(db,row,user,"contact_reminder_"+contact.state)
+    db.commit()
+    return {"state":contact.state}
 
 
 @router.post("/reminders/claim")
@@ -356,13 +603,15 @@ def claim(user: int = Depends(actor), db: Session = Depends(get_db)):
         sync_tasks(db, scope)
     owned = [c.id for c in scopes]
     rows = db.scalars(select(Lead).join(Task, Task.id == Lead.task_id).where(
-        Lead.company_id.in_(owned), Lead.status == "new", Lead.reminder_state == "pending",
+        Lead.company_id.in_(owned), Lead.responded_at.is_(None),
+        Lead.status.in_(("new", "in_progress", "waiting")), Lead.reminder_state == "pending",
         Lead.due_at <= time.time(), Task.status == "open").order_by(Lead.due_at).limit(20)).all()
     claimed = []
     for row in rows:
         token = uuid4().hex
         result = db.execute(update(Lead).where(Lead.id == row.id, Lead.version == row.version,
-            Lead.status == "new", Lead.reminder_state == "pending").values(
+            Lead.responded_at.is_(None), Lead.status.in_(("new", "in_progress", "waiting")),
+            Lead.reminder_state == "pending").values(
             reminder_state="claimed", reminder_token=token, reminder_at=time.time()),
             execution_options={"synchronize_session": False})
         if result.rowcount:
@@ -378,7 +627,7 @@ def ready(company_id: str, lead_id: str, token: str, user: int = Depends(actor),
     sync_tasks(db, scope)
     row = lead(db, company_id, lead_id, user)
     task = db.get(Task, row.task_id)
-    return {"active": row.status == "new" and row.reminder_state == "claimed" and
+    return {"active": row.responded_at is None and row.status in ("new", "in_progress", "waiting") and row.reminder_state == "claimed" and
         row.reminder_token == token and task is not None and task.status == "open"}
 
 
@@ -390,8 +639,9 @@ def resolve(company_id: str, lead_id: str, payload: ReminderResult,
         raise HTTPException(409, "Reminder claim changed")
     if row.reminder_state != "claimed":
         return {"state": row.reminder_state}
-    row.reminder_state = payload.outcome if row.status == "new" else "cancelled"
+    row.reminder_state = payload.outcome if row.responded_at is None and row.status in ("new", "in_progress", "waiting") else "cancelled"
     event(db, row, user, "reminder_" + row.reminder_state)
     db.commit()
     return {"state": row.reminder_state}
+
 

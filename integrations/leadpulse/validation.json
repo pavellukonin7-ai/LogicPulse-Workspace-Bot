@@ -1,57 +1,63 @@
 {
-  "checked_on": "2026-12-13",
-  "integration_version": "0.5.0",
+  "checked_on": "2026-12-18",
+  "integration_version": "0.8.0",
   "bot_suite": {
     "result": "passed",
-    "tests": 56
+    "tests": 67
   },
   "api_suite": {
     "result": "passed",
-    "tests": 38,
+    "tests": 62,
     "database": "isolated temporary SQLite",
-    "models": "public text-to-action-assistant sources",
-    "includes": "ASGI workflow across actual bot and API"
+    "models": "pinned public Text-to-Action sources",
+    "api_dependency_versions": {
+      "FastAPI": "0.141.1",
+      "SQLAlchemy": "2.0.45"
+    },
+    "includes": "real aiogram Dispatcher, actual API and SQLite CRM workflow"
   },
-  "integration_scenarios": {
-    "result": "passed",
-    "new_fixture_companies": 2,
-    "company_modes": [
-      "demo",
-      "pilot"
-    ],
-    "linked_tasks": 14,
-    "all_tasks_completed": true,
-    "duplicate_companies": 0,
-    "sample_blocked_in_pilot": true,
-    "cross_company_access_blocked": true,
-    "reports_rendered": 2,
-    "telegram_callback_limit_checked": true,
-    "reminders_after_completion": 0,
-    "backend": "real HTTP",
-    "database": "separate temporary container",
-    "temporary_container_removed": true,
-    "filter_pages": [
-      10,
-      2
-    ],
-    "filters_checked": 5,
-    "filter_context_preserved": true,
-    "search_pages": [
-      10,
-      2
-    ],
-    "search_context_preserved": true,
-    "search_clear_verified": true,
-    "search_unicode_verified": true
-  },
-  "telegram_delivery": "captured test transport; no live messages",
-  "paid_ai_requests": 0,
-  "source_base_commit": "850cf8d85a28c3a279941fdfd9ff1e4d02a38738",
-  "notes": [
-    "Real companies and their willingness to pay have not been tested.",
-    "Runtime databases, credentials and per-user deployment reports are excluded.",
-    "Service permission tests require the installed Linux service and are run separately."
+  "checks": [
+    "working statuses do not acknowledge first response",
+    "persistent, paginated and idempotent notes",
+    "future contact dates in Moscow time",
+    "single owner reminder per plan",
+    "cancel/close/reschedule invalidate prior reminder",
+    "search and filter context preserved",
+    "company and actor scope",
+    "optimistic concurrency",
+    "additive schema migration retains existing leads and tasks",
+    "atomic contact completion with persistent note",
+    "completion does not acknowledge first response or close lead",
+    "completed plans excluded from active contacts",
+    "stale completion cannot finish a rescheduled plan",
+    "repeated completion after restart or new plan is idempotent",
+    "cross-company contact agenda respects actor scope",
+    "disjoint upcoming-today and overdue lists with Moscow midnight",
+    "agenda excludes completed, cancelled and closed records",
+    "time-ordered pagination and short callbacks open current card"
   ],
-  "text_to_action_ref": "b41fd85e2c55fe7572b1f2ca833e3fcd0c016388"
+  "telegram_delivery": "0.8.0 captured test transport; no live messages",
+  "production_deployment": "installed 2026-12-18; existing LeadPulse rows and environment preserved; health and access checked",
+  "paid_ai_requests": 0,
+  "source_base_commit": "500da3b1f8b1dc54b70cd9d1620da51462f89534",
+  "text_to_action_ref": "b41fd85e2c55fe7572b1f2ca833e3fcd0c016388",
+  "notes": [
+    "Runtime databases, credentials and client messages are excluded.",
+    "Post-install service-identity checks passed with captured Telegram transport; real 0.6.0 reminder receipt was separately confirmed by the owner."
+  ],
+  "previous_live_delivery": {
+    "version": "0.6.0",
+    "date": "2026-12-18",
+    "status": "owner confirmed receipt in Telegram"
+  },
+  "server_api_suite": {
+    "result": "passed",
+    "tests": 62,
+    "network": "none",
+    "database": "ephemeral temporary SQLite",
+    "api_dependency_versions": {
+      "FastAPI": "0.140.6",
+      "SQLAlchemy": "2.0.51"
+    }
+  }
 }
-

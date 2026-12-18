@@ -94,6 +94,10 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_command_and_foreign_private_or_group_denied(self):
         await self.feed(text="/leadpulse")
         self.assertEqual(len(self.api_calls),1)
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        labels=[b.text for buttons in screen.reply_markup.inline_keyboard for b in buttons]
+        self.assertIn('Контакты на сегодня',labels)
+        self.assertIn('Просроченные контакты',labels)
         await self.feed(text="/leadpulse",user=99)
         await self.feed(text="/leadpulse",group=True)
         self.assertEqual(len(self.api_calls),1)
@@ -425,6 +429,184 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Пустой список",screen.text)
         self.assertTrue(any(b.callback_data=="lp:x:repair:a" for row in screen.reply_markup.inline_keyboard for b in row))
 
+    def followup_row(self, **changes):
+        return {"id":"1"*32,"company_id":"p12345678","version":123456789,
+            "customer":"<Клиент>","contact":"Test only","request":"Нужен бот",
+            "status":"waiting","responded_at":None,"due_at":2000000000,
+            "task_id":"test-task","reminder_state":"pending","note_count":2,
+            "next_contact":{"due_at":2000000000,"action":"Уточнить <срок>","state":"pending",
+                            "operation_id":"c"*32},**changes}
+
+    def test_followup_card_renders_context_and_safe_buttons(self):
+        row=self.followup_row()
+        text=self.module.card(row)
+        self.assertIn('Ждём клиента',text)
+        self.assertIn('Следующий контакт',text)
+        self.assertIn('&lt;срок&gt;',text)
+        self.assertIn('Заметок: 2',text)
+        token=self.module.remember_search(123456789,row['company_id'],'бот')
+        keys=self.module.card_keys(row,'a~'+token)
+        labels=[b.text for buttons in keys.inline_keyboard for b in buttons]
+        self.assertIn('Заметки',labels)
+        self.assertIn('Следующий контакт',labels)
+        self.assertIn('Сменить статус',labels)
+        self.assertIn('Связались',labels)
+        self.assertIn('Напоминание о первом ответе:',text)
+        for buttons in keys.inline_keyboard:
+            for b in buttons:self.assertLessEqual(len(b.callback_data.encode()),64)
+
+    def test_contact_time_requires_explicit_moscow_format(self):
+        stamp=self.module.parse_contact_time('25.12.2026 15:30',now=1797552000)
+        self.assertEqual(self.module.datetime.fromtimestamp(stamp,self.module.timezone.utc).hour,12)
+        for text in ['завтра','31.02.2027 10:00','25.12.2026 15:30 UTC','01.01.2000 12:00']:
+            with self.assertRaises(ValueError):self.module.parse_contact_time(text,now=1797552000)
+
+    async def test_note_form_requires_confirmation_and_preserves_search(self):
+        row=self.followup_row(version=1,status='new',next_contact=None,note_count=0)
+        token=self.module.remember_search(123456789,row['company_id'],'бот')
+        context=self.module.remember_card(row,'a~'+token)
+        writes=[]
+        async def api(method,path,user,data=None,params=None):
+            if method=='PUT':
+                writes.append(data);row['version']+=1;row['note_count']=1
+                return {'version':row['version']}
+            return row
+        self.module.request=AsyncMock(side_effect=api)
+        await self.feed(data=f'lp:e:{context}:add-note')
+        await self.feed(text='Обсудили <срок>')
+        self.assertEqual(writes,[])
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn('&lt;срок&gt;',screen.text)
+        save=screen.reply_markup.inline_keyboard[0][0].callback_data
+        await self.feed(data=save)
+        self.assertEqual(len(writes),1)
+        self.assertEqual(writes[0]['text'],'Обсудили <срок>')
+        await self.feed(data=save)
+        self.assertEqual(len(writes),1)
+        returned=[c for c in self.session.calls if isinstance(c,SendMessage)][-2]
+        self.assertTrue(any(b.callback_data.endswith(':a~'+token) for buttons in returned.reply_markup.inline_keyboard for b in buttons))
+
+    async def test_next_contact_form_validates_date_and_cancels_without_save(self):
+        row=self.followup_row(version=1,next_contact=None)
+        self.module.request=AsyncMock(return_value=row)
+        context=self.module.remember_card(row,'a')
+        await self.feed(data=f'lp:e:{context}:contact')
+        await self.feed(text='31.02.2027 10:00')
+        self.assertIn('будущая дата',[c for c in self.session.calls if isinstance(c,SendMessage)][-1].text)
+        future=(self.module.datetime.now(self.module.timezone(self.module.timedelta(hours=3)))+
+                self.module.timedelta(days=2)).strftime('%d.%m.%Y %H:%M')
+        await self.feed(text=future)
+        await self.feed(text='Уточнить решение')
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn('Клиенту бот не пишет',screen.text)
+        cancel=screen.reply_markup.inline_keyboard[1][0].callback_data
+        await self.feed(data=cancel)
+        self.assertTrue(all(call.args[0]=='GET' for call in self.module.request.call_args_list))
+
+    async def test_edit_expiry_wrong_actor_and_old_save_do_not_mutate(self):
+        row=self.followup_row()
+        context=self.module.remember_card(row,'a')
+        await self.feed(data=f'lp:e:{context}:set-won',user=99)
+        await self.feed(data=f'lp:e:{context}:set-won',group=True)
+        self.assertEqual(self.api_calls,[])
+        self.module.EDIT_CARDS[context]['at']-=3601
+        await self.feed(data=f'lp:e:{context}:set-won')
+        await self.feed(data='lp:edit-save:'+'0'*32)
+        self.assertEqual(self.api_calls,[])
+
+    async def test_complete_contact_requires_confirmation_and_preserves_search(self):
+        row=self.followup_row(version=2)
+        search=self.module.remember_search(123456789,row['company_id'],'бот')
+        context=self.module.remember_card(row,'f~'+search)
+        self.module.request=AsyncMock(side_effect=[row,{**row,'version':3,'note_count':3,'next_contact':None}])
+        await self.feed(data=f'lp:e:{context}:complete')
+        self.assertTrue(all(call.args[0]=='GET' for call in self.module.request.call_args_list))
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn('Отметить контакт',screen.text)
+        self.assertIn('&lt;срок&gt;',screen.text)
+        save=screen.reply_markup.inline_keyboard[0][0].callback_data
+        await self.feed(data=save)
+        request=self.module.request.await_args
+        self.assertEqual(request.args[0],'POST')
+        self.assertTrue(request.args[1].endswith('/next-contact/complete'))
+        self.assertEqual(request.args[3],{'expected_version':2,'operation_id':'c'*32})
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        buttons=[b for bs in screen.reply_markup.inline_keyboard for b in bs]
+        self.assertNotIn('Связались',[b.text for b in buttons])
+        self.assertTrue(any(b.callback_data.endswith(':f~'+search) for b in buttons))
+
+    async def test_stale_contact_completion_and_other_actor_do_not_mutate(self):
+        row=self.followup_row(version=2)
+        context=self.module.remember_card(row,'a')
+        self.module.request=AsyncMock(return_value={**row,'version':3})
+        await self.feed(data=f'lp:e:{context}:complete')
+        self.assertIn('изменился',[c for c in self.session.calls if isinstance(c,SendMessage)][-1].text)
+        self.assertEqual(self.module.request.await_count,1)
+        self.module.request.reset_mock()
+        await self.feed(data=f'lp:e:{context}:complete-save',user=99)
+        await self.feed(data=f'lp:e:{context}:complete-save',group=True)
+        self.module.request.assert_not_awaited()
+
+    async def test_contact_reminder_has_completion_button_and_distinct_first_response_label(self):
+        row=self.followup_row()
+        self.module.request=AsyncMock(side_effect=[
+            {'items':[{'lead':row,'contact':row['next_contact'],'token':'b'*32,'chat_id':123456789}]},
+            {'active':True},{'state':'sent'}])
+        send=AsyncMock()
+        await self.module.notify_contacts_once(type('FakeBot',(),{'send_message':send})())
+        self.assertIn('Пора связаться',send.call_args.args[1])
+        self.assertIn('Напоминание о первом ответе:',send.call_args.args[1])
+        labels=[b.text for bs in send.call_args.kwargs['reply_markup'].inline_keyboard for b in bs]
+        self.assertIn('Связались',labels)
+        self.assertEqual(self.module.request.await_args.args[3]['outcome'],'sent')
+
+    async def test_agenda_opens_current_card_with_short_callbacks_and_pagination(self):
+        row={**self.followup_row(),'company_name':'Демо: ремонт','company_demo':True}
+        self.module.request=AsyncMock(side_effect=[
+            {'items':[row],'total':12,'has_more':True,'as_of':2000000000},row])
+        await self.feed(data='lp:g:overdue:0')
+        self.assertEqual(self.module.request.await_args.kwargs['params'],{'view':'overdue','offset':0})
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn('Просроченные контакты',screen.text)
+        buttons=[b for bs in screen.reply_markup.inline_keyboard for b in bs]
+        self.assertIn('Далее',[b.text for b in buttons])
+        self.assertTrue(any('Демо: ремонт' in b.text for b in buttons))
+        for b in buttons:self.assertLessEqual(len(b.callback_data.encode()),64)
+        open_card=next(b.callback_data for b in buttons if b.callback_data.startswith('lp:e:'))
+        await self.feed(data=open_card)
+        self.assertEqual(self.module.request.await_args.args[:2],('GET',f"/companies/{row['company_id']}/leads/{row['id']}"))
+        card=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn('&lt;Клиент&gt;',card.text)
+        self.assertIn('Связались',[b.text for bs in card.reply_markup.inline_keyboard for b in bs])
+
+    async def test_agenda_empty_page_and_invalid_or_foreign_callbacks(self):
+        self.module.request=AsyncMock(return_value={'items':[],'total':0,'has_more':False,'as_of':2000000000})
+        await self.feed(data='lp:g:today:0')
+        self.assertIn('Предстоящих контактов на сегодня нет.',[c for c in self.session.calls if isinstance(c,SendMessage)][-1].text)
+        self.module.request.return_value={'items':[],'total':12,'has_more':False,'as_of':2000000000}
+        await self.feed(data='lp:g:overdue:20')
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn('На этой странице',screen.text)
+        self.assertTrue(any(b.callback_data=='lp:g:overdue:10' for bs in screen.reply_markup.inline_keyboard for b in bs))
+        self.module.request.reset_mock()
+        for data in ('lp:g:all:0','lp:g:today:-1','lp:g:today:1000001','lp:g:today:invalid'):
+            await self.feed(data=data)
+        await self.feed(data='lp:g:today:0',user=99)
+        await self.feed(data='lp:g:today:0',group=True)
+        self.module.request.assert_not_awaited()
+
+    async def test_uncertain_contact_delivery_has_one_attempt_and_no_customer_send(self):
+        row=self.followup_row()
+        self.module.request=AsyncMock(side_effect=[
+            {'items':[{'lead':row,'contact':row['next_contact'],'token':'b'*32,'chat_id':123456789}]},
+            {'active':True},{'state':'unknown'}])
+        send=AsyncMock(side_effect=TimeoutError('fake timeout'))
+        await self.module.notify_contacts_once(type('FakeBot',(),{'send_message':send})())
+        self.assertEqual(send.await_count,1)
+        self.assertEqual(send.call_args.args[0],123456789)
+        self.assertEqual(self.module.request.call_args.args[3]['outcome'],'unknown')
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 
