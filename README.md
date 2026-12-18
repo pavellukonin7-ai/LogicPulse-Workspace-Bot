@@ -3,7 +3,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![aiogram](https://img.shields.io/badge/aiogram-3.23-2CA5E0?logo=telegram&logoColor=white)](https://docs.aiogram.dev/)
 [![Tests](https://github.com/pavellukonin7-ai/LogicPulse-Workspace-Bot/actions/workflows/tests.yml/badge.svg)](https://github.com/pavellukonin7-ai/LogicPulse-Workspace-Bot/actions/workflows/tests.yml)
-[![Version](https://img.shields.io/badge/version-1.3.4--leadpulse-111827)](VERSION)
+[![Version](https://img.shields.io/badge/version-1.3.5--leadpulse-111827)](VERSION)
 
 Единый Telegram-бот для личных планов, командных задач, напоминаний и работы
 с AI. Проект объединяет управление задачами, AI-помощника, генератор QR-кодов
@@ -27,7 +27,9 @@
 - работа 24/7 через `systemd`;
 - автоматическое переподключение после сетевых ошибок.
 
-## LeadPulse 0.5.0
+## LeadPulse 0.6.0
+
+В карточку добавлены статусы «В работе» и «Ждём клиента», история заметок и следующий контакт с напоминанием владельцу. Рабочий статус не отмечает первый ответ автоматически. Подробнее: [работа с обращением](docs/LEADPULSE_CRM.md).
 
 Поиск по имени клиента и тексту заявки работает без учёта регистра, вместе с фильтрами и страницами. Запрос сохраняется в карточках; кнопка «Сбросить поиск» возвращает список текущего фильтра. Поиск не использует AI.
 
@@ -159,5 +161,6 @@ python -m unittest discover -s tests -v
 ## Автор
 
 **Павел Луконин** — LogicPulse.
+
 
 

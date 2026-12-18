@@ -32,3 +32,5 @@ integrations/leadpulse/backups/
 integrations/leadpulse/qa/
 .env.*
 !.env.example
+.test-text-to-action/
+

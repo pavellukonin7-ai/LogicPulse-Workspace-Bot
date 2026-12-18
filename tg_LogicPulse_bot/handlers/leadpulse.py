@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from html import escape
 import logging
 import os
+import re
 import secrets
 import time
 from pathlib import Path
@@ -21,13 +22,46 @@ router = Router(name="leadpulse")
 logger = logging.getLogger(__name__)
 OWNER = int((os.getenv("LEADPULSE_OWNER_ID", "") or "0"))
 BASE = os.getenv("LEADPULSE_URL", "http://127.0.0.1:18080") + "/integrations/leadpulse"
-STATUSES = {"new": "Новое", "contacted": "Ответили клиенту", "won": "Успех", "lost": "Неактуально"}
+STATUSES = {"new": "Новое", "contacted": "Ответили клиенту", "in_progress":"В работе",
+            "waiting":"Ждём клиента", "won": "Успех", "lost": "Неактуально"}
 REMINDERS = {"pending": "ожидает срока", "claimed": "проверяется", "sent": "отправлено",
     "cancelled": "остановлено", "failed": "нужна проверка", "unknown": "доставка не подтверждена"}
-VIEWS = {"a": ("Все", "all"), "n": ("Новые", "new"), "o": ("Просроченные", "overdue"),
-         "r": ("Ответили", "contacted"), "c": ("Закрытые", "closed")}
+VIEWS = {"a": ("Все", "all"), "n": ("Без ответа", "new"), "o": ("Просроченные", "overdue"),
+         "r": ("Ответили", "contacted"), "c": ("Закрытые", "closed"),
+         "i": ("В работе","in_progress"),"w": ("Ждём клиента","waiting"),"f": ("К контакту","followup")}
 SEARCHES = OrderedDict()
 SEARCH_TTL = 3600
+EDIT_CARDS = OrderedDict()
+
+
+def remember_card(row,view):
+    token=secrets.token_hex(6)
+    while token in EDIT_CARDS:
+        token=secrets.token_hex(6)
+    EDIT_CARDS[token]={"company_id":row["company_id"],"lead_id":row["id"],
+        "expected_version":row["version"],"view":view,"owner":OWNER,"at":time.monotonic()}
+    while len(EDIT_CARDS)>256:
+        EDIT_CARDS.popitem(last=False)
+    return token
+
+
+def edit_card(user,token):
+    data=EDIT_CARDS.get(token)
+    if not data or data["owner"]!=user or time.monotonic()-data["at"]>SEARCH_TTL:
+        EDIT_CARDS.pop(token,None)
+        raise LeadPulseError("Карточка устарела. Откройте /leadpulse и выберите обращение заново.")
+    search_text(user,data["company_id"],data["view"])
+    return data.copy()
+
+
+def parse_contact_time(text,now=None):
+    if not re.fullmatch(r"\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}",text):
+        raise ValueError("Use DD.MM.YYYY HH:MM")
+    stamp=datetime.strptime(text,"%d.%m.%Y %H:%M").replace(tzinfo=timezone(timedelta(hours=3))).timestamp()
+    now=time.time() if now is None else now
+    if not now<stamp<=now+366*86400:
+        raise ValueError("Use a future date within one year")
+    return stamp
 
 
 def view_suffix(view):
@@ -81,6 +115,17 @@ class SearchInput(StatesGroup):
     query = State()
 
 
+class NoteInput(StatesGroup):
+    text = State()
+    confirm = State()
+
+
+class ContactInput(StatesGroup):
+    date = State()
+    action = State()
+    confirm = State()
+
+
 async def request(method, path, user, data=None, params=None):
     try:
         token = Path(os.getenv("LEADPULSE_TOKEN_FILE", "/opt/leadpulse/secrets/token")).read_text().strip()
@@ -88,11 +133,13 @@ async def request(method, path, user, data=None, params=None):
             response = await client.request(method, BASE + path, json=data, params=params,
                 headers={"Authorization": "Bearer " + token, "X-Telegram-User-Id": str(user)})
         if response.status_code == 409:
-            if method == "PUT" and path.startswith("/companies/"):
+            if method == "PUT" and path.startswith("/companies/") and "/leads/" not in path:
                 raise LeadPulseError("Не удалось сохранить компанию с этим ID. Начните новый черновик: /leadpulse.")
             raise LeadPulseError("Карточка изменилась. Откройте её заново; повторная заявка не создавалась.")
         if response.status_code in (403, 404):
             raise LeadPulseError("Обращение недоступно.")
+        if response.status_code == 422:
+            raise LeadPulseError("Проверьте текст и дату. Для контакта нужна будущая дата в пределах года.")
         response.raise_for_status()
         return response.json()
     except (OSError, httpx.HTTPError):
@@ -122,24 +169,37 @@ def deadline(stamp):
 
 
 def card(row):
-    return (f"<b>LeadPulse · {escape(STATUSES[row['status']])}</b>\n"
+    text = (f"<b>LeadPulse · {escape(STATUSES[row['status']])}</b>\n"
         f"Клиент: {escape(row['customer'])}\nКонтакт: {escape(row['contact'])}\n\n"
         f"{escape(row['request'])}\n\nПервый ответ до: {deadline(row['due_at'])}\n"
         f"Задача: <code>{escape(row['task_id'])}</code>\n"
         f"Напоминание: {escape(REMINDERS.get(row['reminder_state'], 'нужна проверка'))}")
+    if "note_count" in row:
+        text+=f"\nЗаметок: {row['note_count']}"
+    followup=row.get("next_contact")
+    if followup:
+        text+=(f"\n\n<b>Следующий контакт: {deadline(followup['due_at'])}</b>\n"
+               f"{escape(followup['action'])}\nНапоминание владельцу: "
+               f"{escape(REMINDERS.get(followup['state'],'нужна проверка'))}")
+    return text
 
 
 def card_keys(row, view="a"):
     company_id, ident, version = row["company_id"], row["id"], row["version"]
     suffix = view_suffix(view)
+    context=remember_card(row,view)
     def action(status):
         code = {"contacted":"r", "won":"w", "lost":"l"}[status] if "~" in view else status
-        return f"lp:a:{company_id}:{ident}:{version}:{code}{suffix}"
+        callback=f"lp:a:{company_id}:{ident}:{version}:{code}{suffix}"
+        return callback if len(callback.encode())<=64 else f"lp:e:{context}:set-{status}"
     rows = []
-    if row["status"] == "new":
+    if row["status"] in ("new","in_progress","waiting") and row.get("responded_at") is None:
         rows.append([("Ответили клиенту", action("contacted"))])
-    if row["status"] in ("new", "contacted"):
+    if row["status"] not in ("won", "lost"):
         rows.append([("Успех", action("won")), ("Неактуально", action("lost"))])
+        rows.append([("Сменить статус",f"lp:e:{context}:status"),
+                     ("Следующий контакт",f"lp:e:{context}:contact")])
+    rows.append([("Заметки",f"lp:e:{context}:notes")])
     rows.append([("К обращениям", f"lp:c:{company_id}:0{suffix}")])
     return keyboard(rows)
 
@@ -174,12 +234,147 @@ async def command(message: Message, state: FSMContext):
         await message.answer(str(exc))
 
 
-@router.message(StateFilter(LeadInput, CompanyInput, SearchInput), Command("cancel"))
+@router.message(StateFilter(LeadInput, CompanyInput, SearchInput, NoteInput, ContactInput), Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
     if not allowed(message):
         return await deny(message)
     await state.clear()
     await message.answer("Черновик отменён. Данные не сохранены. /leadpulse")
+
+
+def lead_path(data):
+    return f"/companies/{data['company_id']}/leads/{data['lead_id']}"
+
+
+def edit_confirmation(data):
+    token=data["operation_id"]
+    return keyboard([[("Сохранить",f"lp:edit-save:{token}")],
+                     [("Отменить",f"lp:edit-cancel:{token}")]])
+
+
+async def show_notes(message,user,data,token,offset=0):
+    if offset<0:
+        raise ValueError("Invalid page")
+    history=await request("GET",lead_path(data)+"/notes",user,params={"offset":offset})
+    text=f"<b>Заметки LeadPulse · {history['total']}</b>\n"
+    for note in history["items"]:
+        text+=f"\n{deadline(note['at'])}\n{escape(note['text'])}\n"
+    if not history["items"]:
+        text+="\nЗдесь пока нет заметок." if not history["total"] else "\nНа этой странице заметок нет."
+    rows=[[("Добавить заметку",f"lp:e:{token}:add-note")]]
+    navigation=[]
+    if offset:
+        navigation.append(("Назад",f"lp:e:{token}:page-{max(0,offset-3)}"))
+    if history["has_more"]:
+        navigation.append(("Далее",f"lp:e:{token}:page-{offset+3}"))
+    if navigation:
+        rows.append(navigation)
+    rows.append([("К карточке",f"lp:e:{token}:card")])
+    await message.answer(text,parse_mode="HTML",reply_markup=keyboard(rows))
+
+
+async def edit_action(query,state,token,command):
+    user=query.from_user.id
+    data=edit_card(user,token)
+    path=lead_path(data)
+    if command.startswith("set-"):
+        status=command.removeprefix("set-")
+        if status not in STATUSES or status=="new":
+            raise ValueError("Invalid status")
+        row=await request("PATCH",path,user,{"expected_version":data["expected_version"],"status":status})
+        await state.clear()
+        return await query.message.answer(card(row),reply_markup=card_keys(row,data["view"]),parse_mode="HTML")
+    row=await request("GET",path,user)
+    data["expected_version"]=row["version"]
+    token=remember_card(row,data["view"])
+    await state.clear()
+    if command=="card":
+        return await query.message.answer(card(row),reply_markup=card_keys(row,data["view"]),parse_mode="HTML")
+    if command=="notes" or command.startswith("page-"):
+        return await show_notes(query.message,user,data,token,int(command[5:]) if command.startswith("page-") else 0)
+    if command=="status":
+        if row["status"] in ("won","lost"):
+            return await query.message.answer("Закрытая заявка не переоткрывается.")
+        options=[(STATUSES[s],f"lp:e:{token}:set-{s}") for s in STATUSES if s not in ("new",row["status"])]
+        return await query.message.answer("Выберите статус. «В работе» и «Ждём клиента» не отмечают первый ответ.",
+            reply_markup=keyboard([[item] for item in options]+[[("К карточке",f"lp:e:{token}:card")]]))
+    data["operation_id"]=uuid4().hex
+    if command=="add-note":
+        await state.update_data(**data,kind="note")
+        await state.set_state(NoteInput.text)
+        return await query.message.answer("Заметка к этой заявке: от 1 до 1000 символов. Текст останется в истории. /cancel")
+    if command in ("contact","date","clear"):
+        if row["status"] in ("won","lost"):
+            return await query.message.answer("Для закрытой заявки следующий контакт не назначается.")
+        if command=="contact" and row.get("next_contact"):
+            return await query.message.answer("Следующий контакт уже назначен. Изменить дату или убрать его?",
+                reply_markup=keyboard([[("Изменить контакт",f"lp:e:{token}:date")],
+                    [("Убрать контакт",f"lp:e:{token}:clear")],[("К карточке",f"lp:e:{token}:card")]]))
+        await state.update_data(**data,kind="contact")
+        if command=="clear":
+            await state.update_data(due_at=None,action="")
+            await state.set_state(ContactInput.confirm)
+            return await query.message.answer("Убрать следующий контакт и остановить его напоминание?",
+                reply_markup=edit_confirmation(await state.get_data()))
+        await state.set_state(ContactInput.date)
+        return await query.message.answer("Когда связаться? Введите ДД.ММ.ГГГГ ЧЧ:ММ по московскому времени. "
+            "Например: "+(datetime.now(timezone(timedelta(hours=3)))+timedelta(days=1)).strftime("%d.%m.%Y 12:00")+". /cancel")
+    raise ValueError("Unknown action")
+
+
+@router.message(StateFilter(NoteInput, ContactInput), ~F.text.startswith("/"))
+async def edit_input(message: Message,state: FSMContext):
+    if not allowed(message):
+        return await deny(message)
+    data=await state.get_data()
+    current=await state.get_state()
+    text=(message.text or "").strip()
+    if current==NoteInput.text.state:
+        if not text or len(text)>1000:
+            return await message.answer("Введите заметку от 1 до 1000 символов. /cancel")
+        await state.update_data(note_text=text)
+        await state.set_state(NoteInput.confirm)
+        return await message.answer("<b>Сохранить заметку?</b>\n"+escape(text),parse_mode="HTML",
+                                    reply_markup=edit_confirmation(data))
+    if current==ContactInput.date.state:
+        try:
+            stamp=parse_contact_time(text)
+        except ValueError:
+            return await message.answer("Нужна будущая дата в пределах года: ДД.ММ.ГГГГ ЧЧ:ММ, время московское. /cancel")
+        await state.update_data(due_at=stamp)
+        await state.set_state(ContactInput.action)
+        return await message.answer("Что сделать при контакте? Например: уточнить решение. До 300 символов. /cancel")
+    if current==ContactInput.action.state:
+        if not text or len(text)>300:
+            return await message.answer("Опишите действие: от 1 до 300 символов. /cancel")
+        await state.update_data(action=text)
+        await state.set_state(ContactInput.confirm)
+        return await message.answer(f"<b>Запланировать контакт?</b>\n{deadline(data['due_at'])}\n{escape(text)}\n\n"
+            "Напоминание придёт владельцу. Клиенту бот не пишет.",parse_mode="HTML",reply_markup=edit_confirmation(data))
+    await message.answer("Проверьте черновик и нажмите «Сохранить» или /cancel.")
+
+
+async def save_edit(query,state,operation_id,cancel=False):
+    data=await state.get_data()
+    current=await state.get_state()
+    if data.get("operation_id")!=operation_id or not current or not current.startswith(("NoteInput:","ContactInput:")):
+        return await query.message.answer("Черновик уже обработан или устарел. Откройте /leadpulse.")
+    user=query.from_user.id
+    path=lead_path(data)
+    search_text(user,data["company_id"],data["view"])
+    if not cancel:
+        if current==NoteInput.confirm.state:
+            await request("PUT",path+"/notes/"+operation_id,user,
+                {"expected_version":data["expected_version"],"text":data["note_text"]})
+        elif current==ContactInput.confirm.state:
+            await request("PUT",path+"/next-contact",user,{key:data[key] for key in
+                ("expected_version","operation_id","due_at","action")})
+        else:
+            return await query.message.answer("Сначала заполните и проверьте черновик. /cancel")
+    await state.clear()
+    row=await request("GET",path,user)
+    await query.message.answer("Изменения отменены." if cancel else "Сохранено.")
+    await query.message.answer(card(row),reply_markup=card_keys(row,data["view"]),parse_mode="HTML")
 
 
 @router.message(StateFilter(SearchInput), ~F.text.startswith("/"))
@@ -281,7 +476,7 @@ async def company_panel(message, user, company_id, offset, view="a"):
     token_suffix = "~" + view.split("~", 1)[1] if "~" in view else ""
     tabs = [("✓ " if key == base else "") + label for key, (label, _) in VIEWS.items()]
     filters = [(tabs[i], f"lp:c:{company_id}:0{view_suffix(key + token_suffix)}") for i, key in enumerate(VIEWS)]
-    rows.extend([filters[:2], filters[2:4], filters[4:]])
+    rows.extend(filters[i:i+2] for i in range(0,len(filters),2))
     search_row = [("Поиск обращений", f"lp:s:{company_id}:{view}")]
     if query:
         search_row.append(("Сбросить поиск", f"lp:x:{company_id}:{base}"))
@@ -314,9 +509,10 @@ async def company_panel(message, user, company_id, offset, view="a"):
     found = listing.get("total", metrics["total"])
     search_label = f"Поиск: {escape(query)}\n" if query else ""
     text = (f"<b>{escape(metrics['company'])}</b>\n{label}\n"
-        f"Обращений: {metrics['total']} · новых: {metrics['new']} · просрочено: {metrics['overdue']}\n"
+        f"Обращений: {metrics['total']} · без первого ответа: {metrics['new']} · просрочено: {metrics['overdue']}\n"
         f"Отметили ответ: {metrics['responded']} · в срок: {metrics['within_sla']}\n"
         f"Успех: {metrics['won']} · напоминания требуют проверки: {metrics['reminders_need_review']}\n"
+        f"Напоминания о контакте требуют проверки: {metrics.get('contact_reminders_need_review',0)}\n"
         f"Счётчики компании — за всё время.\n{search_label}Фильтр: {VIEWS[base][0]} · найдено: {found}\n\n"
         + hint)
     await message.answer(text, reply_markup=keyboard(rows), parse_mode="HTML")
@@ -339,6 +535,7 @@ async def summary(message, user, company_id, days):
         f"Доля в срок среди отмеченных ответов: {rate}\nСреднее время до отметки ответа: {average_text}\n"
         f"Успех: {data['won']} · неактуально: {data['lost']}\n"
         f"Напоминания требуют проверки: {data['reminders_need_review']}\n\n"
+        f"Напоминания о контакте требуют проверки: {data.get('contact_reminders_need_review',0)}\n\n"
         "Время считается от сохранения обращения. Отметка ответа не подтверждает доставку клиенту.")
     await message.answer(text, parse_mode="HTML", reply_markup=keyboard([
         [("7 дней", f"lp:r:{company_id}:7"), ("14 дней", f"lp:r:{company_id}:14")],
@@ -357,6 +554,10 @@ async def callback(query: CallbackQuery, state: FSMContext):
         if action == "home":
             await state.clear()
             await panel(query.message, user)
+        elif action == "e":
+            await edit_action(query,state,parts[2],parts[3])
+        elif action in ("edit-save","edit-cancel"):
+            await save_edit(query,state,parts[2],action=="edit-cancel")
         elif action == "company-new":
             access = await request("GET", "/companies", user)
             if not access.get("can_create"):
@@ -440,6 +641,7 @@ async def callback(query: CallbackQuery, state: FSMContext):
             view = parts[4] if len(parts) > 4 else "a"
             search_text(user, parts[2], view)
             row = await request("GET", f"/companies/{parts[2]}/leads/{parts[3]}", user)
+            await state.clear()
             await query.message.answer(card(row), reply_markup=card_keys(row, view), parse_mode="HTML")
         elif action == "a":
             view = parts[6] if len(parts) > 6 else "a"
@@ -471,13 +673,36 @@ async def notify_once(bot):
         await request("POST", path + "/reminder-result", OWNER, {"token": token, "outcome": outcome})
 
 
+async def notify_contacts_once(bot):
+    data=await request("POST","/next-contacts/claim",OWNER)
+    for item in data["items"]:
+        row,contact,token=item["lead"],item["contact"],item["token"]
+        path=f"/companies/{row['company_id']}/leads/{row['id']}/next-contact"
+        ready=await request("GET",path+"-ready",OWNER,params={"token":token})
+        outcome="cancelled"
+        if ready["active"]:
+            try:
+                await bot.send_message(item["chat_id"],
+                    f"<b>Пора связаться с клиентом</b>\n{deadline(contact['due_at'])}\n"
+                    f"{escape(contact['action'])}\n\n"+card(row),
+                    reply_markup=card_keys(row),parse_mode="HTML")
+                outcome="sent"
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                outcome="unknown"
+        await request("POST",path+"-result",OWNER,{"token":token,"outcome":outcome})
+
+
 async def reminder_loop(bot):
     while True:
-        try:
-            await notify_once(bot)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("LeadPulse reminder iteration failed: %s", type(exc).__name__)
+        for notify in (notify_once,notify_contacts_once):
+            try:
+                await notify(bot)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("LeadPulse reminder iteration failed: %s", type(exc).__name__)
         await asyncio.sleep(30)
+
 

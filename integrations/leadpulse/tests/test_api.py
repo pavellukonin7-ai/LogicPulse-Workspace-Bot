@@ -513,6 +513,272 @@ class LeadPulseTests(unittest.TestCase):
         with SessionLocal() as db:
             self.assertEqual(sum(db.get(Task,row["task_id"]).status=="done" for row in leads),1)
 
+    def test_working_status_preserves_first_response_obligation(self):
+        row = self.create()
+        path = f"/companies/repair/leads/{row['id']}"
+        self.age(row)
+        for version, status in [(1, "in_progress"), (2, "waiting")]:
+            response = self.call("PATCH", path, {"expected_version":version, "status":status})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIsNone(response.json()["responded_at"])
+            self.assertEqual(response.json()["reminder_state"], "pending")
+        self.assertEqual(len(self.call("POST", "/reminders/claim").json()["items"]), 1)
+        response = self.call("PATCH", path, {"expected_version":3,"status":"contacted"})
+        self.assertIsNotNone(response.json()["responded_at"])
+        with SessionLocal() as db:
+            self.assertEqual(db.get(Task, row["task_id"]).status, "done")
+
+    def test_notes_are_persistent_idempotent_and_do_not_finish_task(self):
+        row = self.create()
+        path = f"/companies/repair/leads/{row['id']}/notes/" + "a"*32
+        body = {"expected_version":1,"text":"Обсудили <бюджет>. Перезвонить."}
+        first = self.call("PUT", path, body)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(self.call("PUT", path, body).status_code, 200)
+        engine.dispose()
+        history = self.call("GET", path.rsplit("/",1)[0]).json()
+        self.assertEqual(history["total"], 1)
+        self.assertEqual(history["items"][0]["text"], body["text"])
+        with SessionLocal() as db:
+            self.assertEqual(db.get(Task, row["task_id"]).status, "open")
+            self.assertEqual(db.get(api.Lead,row["id"]).version, 2)
+            self.assertFalse(any(body["text"] in x.action for x in db.scalars(select(api.Event))))
+
+    def test_note_validation_stale_draft_and_scope(self):
+        row = self.create()
+        path = f"/companies/repair/leads/{row['id']}/notes/" + "b"*32
+        for text in [" ", "x"*1001]:
+            self.assertEqual(self.call("PUT",path,{"expected_version":1,"text":text}).status_code,422)
+        body={"expected_version":1,"text":"Internal note"}
+        self.assertEqual(self.call("PUT",path,body,user=99).status_code,404)
+        self.assertEqual(self.call("PUT",path.replace('/repair/','/video/'),body).status_code,404)
+        self.call("PATCH",path.split('/notes/')[0],{"expected_version":1,"status":"contacted"})
+        self.assertEqual(self.call("PUT",path,body).status_code,409)
+
+    def schedule_contact(self, row, version=1, key="c"*32, **changes):
+        import time
+        body={"expected_version":version,"operation_id":key,
+              "due_at":time.time()+3600,"action":"Уточнить решение клиента",**changes}
+        path=f"/companies/repair/leads/{row['id']}/next-contact"
+        response=self.call("PUT",path,body)
+        return path,body,response
+
+    def test_next_contact_survives_restart_and_duplicate_save(self):
+        row=self.create()
+        path,body,response=self.schedule_contact(row)
+        self.assertEqual(response.status_code,200,response.text)
+        again=self.call("PUT",path,body)
+        self.assertEqual(again.status_code,200,again.text)
+        engine.dispose()
+        detail=self.call("GET",path.removesuffix('/next-contact')).json()
+        self.assertEqual(detail['next_contact']['action'],body['action'])
+        self.assertEqual(detail['next_contact']['due_at'],body['due_at'])
+        self.assertEqual(detail['version'],2)
+        changed={**body,"action":"Different"}
+        self.assertEqual(self.call("PUT",path,changed).status_code,409)
+
+    def test_next_contact_requires_future_valid_date_and_open_card(self):
+        row=self.create()
+        path,body,_=self.schedule_contact(row,due_at=1)
+        self.assertEqual(self.call("PUT",path,body).status_code,422)
+        for value in ["not a date",-1,True]:
+            self.assertEqual(self.call("PUT",path,{**body,"due_at":value}).status_code,422)
+        _,body,_=self.schedule_contact(row,action=" ")
+        self.assertEqual(self.call("PUT",path,body).status_code,422)
+        self.call("PATCH",path.removesuffix('/next-contact'),{"expected_version":1,"status":"lost"})
+        _,_,response=self.schedule_contact(row,version=2)
+        self.assertEqual(response.status_code,409)
+
+    def test_closing_or_clearing_next_contact_stops_owner_reminder(self):
+        row=self.create()
+        path,body,response=self.schedule_contact(row)
+        self.assertEqual(response.status_code,200,response.text)
+        with SessionLocal() as db:
+            db.get(api.NextContact,row['id']).due_at=1
+            db.commit()
+        self.call("PATCH",path.removesuffix('/next-contact'),{"expected_version":2,"status":"won"})
+        self.assertEqual(self.call("POST","/next-contacts/claim").json()['items'],[])
+        other=self.create(key="other")
+        path,body,response=self.schedule_contact(other)
+        cleared=self.call("PUT",path,{"expected_version":2,"operation_id":"d"*32,"due_at":None,"action":""})
+        self.assertEqual(cleared.status_code,200,cleared.text)
+        self.assertIsNone(self.call("GET",path.removesuffix('/next-contact')).json()['next_contact'])
+
+    def test_first_response_does_not_cancel_next_contact(self):
+        row=self.create()
+        path,_,_=self.schedule_contact(row)
+        self.call("PATCH",path.removesuffix('/next-contact'),{"expected_version":2,"status":"contacted"})
+        with SessionLocal() as db:
+            db.get(api.NextContact,row['id']).due_at=1
+            db.commit()
+        items=self.call("POST","/next-contacts/claim").json()['items']
+        self.assertEqual(len(items),1)
+        self.assertEqual(items[0]['lead']['id'],row['id'])
+        self.assertEqual(self.call("POST","/next-contacts/claim").json()['items'],[])
+
+    def test_next_contact_scope_stale_edit_and_private_history(self):
+        row=self.create()
+        path,body,_=self.schedule_contact(row)
+        for user,company in [(99,'repair'),(OWNER,'video')]:
+            target=path.replace('/repair/','/'+company+'/')
+            self.assertEqual(self.call('PUT',target,body,user=user).status_code,404)
+        self.assertEqual(self.call('PUT',path,{**body,'operation_id':'e'*32}).status_code,409)
+        self.assertEqual(self.call('POST','/next-contacts/claim',user=99).json()['items'],[])
+
+    def test_rescheduling_invalidates_claim_and_unknown_delivery_is_not_retried(self):
+        row=self.create()
+        path,_,_=self.schedule_contact(row)
+        with SessionLocal() as db:
+            db.get(api.NextContact,row['id']).due_at=1
+            db.commit()
+        claimed=self.call('POST','/next-contacts/claim').json()['items'][0]
+        _,_,response=self.schedule_contact(row,version=2,key='f'*32)
+        self.assertEqual(response.status_code,200,response.text)
+        check=self.client.get(PREFIX+path+'-ready',params={'token':claimed['token']},headers=headers)
+        self.assertFalse(check.json()['active'])
+        self.assertEqual(self.call('POST',path+'-result',{'token':claimed['token'],'outcome':'sent'}).status_code,409)
+        with SessionLocal() as db:
+            db.get(api.NextContact,row['id']).due_at=1
+            db.commit()
+        current=self.call('POST','/next-contacts/claim').json()['items'][0]
+        result=self.call('POST',path+'-result',{'token':current['token'],'outcome':'unknown'})
+        self.assertEqual(result.json()['state'],'unknown')
+        engine.dispose()
+        self.assertEqual(self.call('POST','/next-contacts/claim').json()['items'],[])
+
+    def test_parallel_next_contact_claim_is_single(self):
+        row=self.create()
+        self.schedule_contact(row)
+        with SessionLocal() as db:
+            db.get(api.NextContact,row['id']).due_at=1
+            db.commit()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(lambda _:self.call('POST','/next-contacts/claim').json(),range(2)))
+        self.assertEqual(sum(len(x['items']) for x in results),1)
+
+    def test_note_history_has_bounded_pages_and_cross_company_denial(self):
+        row=self.create()
+        path=f"/companies/repair/leads/{row['id']}/notes"
+        for i in range(5):
+            response=self.call('PUT',path+'/'+f'{i:032x}',{'expected_version':i+1,'text':f'Note {i}'})
+            self.assertEqual(response.status_code,200,response.text)
+        first=self.call('GET',path).json()
+        second=self.call('GET',path+'?offset=3').json()
+        self.assertEqual((len(first['items']),len(second['items'])),(3,2))
+        self.assertTrue(first['has_more']);self.assertFalse(second['has_more'])
+        self.assertEqual(self.call('GET',path.replace('/repair/','/video/')).status_code,404)
+        self.assertEqual(self.call('GET',path+'?offset=-1').status_code,422)
+
+    def test_task_completion_keeps_work_status_and_next_contact(self):
+        row=self.create()
+        self.schedule_contact(row)
+        path=f"/companies/repair/leads/{row['id']}"
+        self.call('PATCH',path,{'expected_version':2,'status':'waiting'})
+        with SessionLocal() as db:
+            db.get(Task,row['task_id']).status='done';db.commit()
+        response=self.call('GET',path).json()
+        self.assertEqual(response['status'],'waiting')
+        self.assertIsNotNone(response['responded_at'])
+        self.assertIsNotNone(response['next_contact'])
+
+    def test_followup_filter_combines_search_and_excludes_closed_cards(self):
+        rows=[self.create(key=f'contact-filter:{i}',customer='Анна '+str(i)) for i in range(3)]
+        for i,row in enumerate(rows[:2]):
+            self.schedule_contact(row,key=f'{i:032x}')
+        self.call('PATCH',f"/companies/repair/leads/{rows[1]['id']}",{'expected_version':2,'status':'lost'})
+        self.call('PATCH',f"/companies/repair/leads/{rows[0]['id']}",{'expected_version':2,'status':'waiting'})
+        result=self.search('АННА',view='followup').json()
+        self.assertEqual([x['id'] for x in result['items']],[rows[0]['id']])
+        self.assertEqual(self.search('АННА',view='waiting').json()['total'],1)
+        self.assertEqual(self.search('АННА',view='new').json()['total'],2)
+
+    def test_crm_bot_flow_uses_real_api_and_isolated_sqlite(self):
+        import asyncio,time
+        from datetime import datetime,timedelta,timezone
+        from aiogram import Bot,Dispatcher
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.methods import SendMessage
+        from aiogram.types import Update
+        root=Path(__file__).parents[3]
+        def load(name,path):
+            spec=importlib.util.spec_from_file_location(name,path)
+            module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+            return module
+        capture=load('crm_capture',root/'tests/test_leadpulse.py')
+        module=load('crm_bot',root/'tg_LogicPulse_bot/handlers/leadpulse.py')
+        row=self.create(customer='Тест CRM')
+        path=f"/companies/repair/leads/{row['id']}"
+        async def run():
+            session=capture.CaptureSession();bot=Bot('123456:'+'A'*35,session=session)
+            dp=Dispatcher(storage=MemoryStorage());dp.include_router(module.router)
+            counter=0
+            async def real_api(method,path,user,data=None,params=None):
+                result=self.client.request(method,PREFIX+path,json=data,params=params,
+                    headers={**headers,'X-Telegram-User-Id':str(user)})
+                self.assertEqual(result.status_code,200,result.text)
+                return result.json()
+            module.request=real_api
+            async def feed(data=None,text=None):
+                nonlocal counter
+                counter+=1;person={'id':OWNER,'is_bot':False,'first_name':'Fixture'}
+                message={'message_id':counter,'date':int(time.time()),'from':person,'chat':{'id':OWNER,'type':'private'}}
+                update={'update_id':counter}
+                if data:update['callback_query']={'id':str(counter),'from':person,'chat_instance':'test','data':data,'message':message}
+                else:message['text']=text;update['message']=message
+                await dp.feed_update(bot,Update.model_validate(update))
+                return [m for m in session.calls if isinstance(m,SendMessage)][-1]
+            def button(message,label):
+                return next(b.callback_data for buttons in message.reply_markup.inline_keyboard for b in buttons if b.text==label)
+            try:
+                screen=await feed(data=f"lp:v:repair:{row['id']}")
+                menu=await feed(data=button(screen,'Сменить статус'))
+                screen=await feed(data=button(menu,'В работе'))
+                history=await feed(data=button(screen,'Заметки'))
+                await feed(data=button(history,'Добавить заметку'))
+                preview=await feed(text='Обсудили <срок>')
+                screen=await feed(data=button(preview,'Сохранить'))
+                await feed(data=button(screen,'Следующий контакт'))
+                date=(datetime.now(timezone(timedelta(hours=3)))+timedelta(days=2)).strftime('%d.%m.%Y %H:%M')
+                await feed(text=date)
+                preview=await feed(text='Уточнить решение')
+                screen=await feed(data=button(preview,'Сохранить'))
+                self.assertIn('Следующий контакт:',screen.text)
+                with SessionLocal() as db:
+                    db.get(api.NextContact,row['id']).due_at=1;db.commit()
+                before=len([m for m in session.calls if isinstance(m,SendMessage)])
+                await module.notify_contacts_once(bot)
+                await module.notify_contacts_once(bot)
+                self.assertEqual(len([m for m in session.calls if isinstance(m,SendMessage)])-before,1)
+                screen=await feed(data=button(screen,'Ответили клиенту'))
+                screen=await feed(data=button(screen,'Успех'))
+                self.assertNotIn('Следующий контакт:',screen.text)
+                for method in session.calls:
+                    markup=getattr(method,'reply_markup',None)
+                    if markup:
+                        for buttons in markup.inline_keyboard:
+                            for b in buttons:self.assertLessEqual(len(b.callback_data.encode()),64)
+            finally:
+                await dp.storage.close();await bot.session.close()
+        asyncio.run(run())
+        with SessionLocal() as db:
+            self.assertEqual(db.get(Task,row['task_id']).status,'done')
+            self.assertEqual(db.get(api.Lead,row['id']).status,'won')
+            self.assertEqual(db.get(api.NextContact,row['id']).state,'cancelled')
+            self.assertEqual(db.scalar(select(func.count()).select_from(api.LeadNote)),1)
+
+    def test_additive_schema_upgrade_keeps_existing_lead_and_task(self):
+        row=self.create()
+        api.LeadNote.__table__.drop(engine)
+        api.NextContact.__table__.drop(engine)
+        Base.metadata.create_all(engine)
+        detail=self.call('GET',f"/companies/repair/leads/{row['id']}").json()
+        self.assertEqual(detail['customer'],row['customer'])
+        self.assertEqual(detail['note_count'],0)
+        self.assertIsNone(detail['next_contact'])
+        with SessionLocal() as db:
+            self.assertEqual(db.get(Task,row['task_id']).status,'open')
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 
