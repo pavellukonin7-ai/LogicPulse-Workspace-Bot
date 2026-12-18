@@ -692,6 +692,84 @@ class LeadPulseTests(unittest.TestCase):
         self.assertEqual(self.search('АННА',view='waiting').json()['total'],1)
         self.assertEqual(self.search('АННА',view='new').json()['total'],2)
 
+    def complete_contact(self, row, version=2, operation_id="c"*32, company="repair", user=OWNER):
+        return self.call("POST", f"/companies/{company}/leads/{row['id']}/next-contact/complete",
+            {"expected_version":version,"operation_id":operation_id}, user=user)
+
+    def test_complete_contact_records_history_and_keeps_first_response_open(self):
+        row=self.create()
+        self.schedule_contact(row,action="Уточнить решение")
+        response=self.complete_contact(row)
+        self.assertEqual(response.status_code,200,response.text)
+        detail=response.json()
+        self.assertIsNone(detail['next_contact'])
+        self.assertEqual((detail['status'],detail['version'],detail['note_count']),('new',3,1))
+        self.assertIsNone(detail['responded_at'])
+        self.assertEqual(detail['reminder_state'],'pending')
+        with SessionLocal() as db:
+            self.assertEqual(db.get(Task,row['task_id']).status,'open')
+            self.assertEqual(db.get(api.NextContact,row['id']).state,'completed')
+            note=db.scalar(select(api.LeadNote))
+            self.assertIn('Контакт выполнен.',note.text)
+            self.assertIn('Уточнить решение',note.text)
+            self.assertIn('МСК',note.text)
+        self.assertEqual(self.search('',view='followup').json()['total'],0)
+        self.assertEqual(self.call('POST','/next-contacts/claim').json()['items'],[])
+
+    def test_repeated_completion_is_idempotent_after_new_plan_and_restart(self):
+        row=self.create();self.schedule_contact(row)
+        self.assertEqual(self.complete_contact(row).status_code,200)
+        self.schedule_contact(row,version=3,key='d'*32)
+        engine.dispose()
+        result=self.complete_contact(row)
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertEqual(result.json()['version'],4)
+        self.assertEqual(result.json()['next_contact']['operation_id'],'d'*32)
+        self.assertEqual(result.json()['note_count'],1)
+        with SessionLocal() as db:
+            self.assertEqual(db.scalar(select(func.count()).select_from(api.Event).where(api.Event.action=='contact_completed')),1)
+
+    def test_stale_completion_cannot_finish_a_rescheduled_or_changed_card(self):
+        row=self.create();self.schedule_contact(row)
+        self.assertEqual(self.complete_contact(row,version=1).status_code,409)
+        self.schedule_contact(row,version=2,key='d'*32)
+        self.assertEqual(self.complete_contact(row,version=3).status_code,409)
+        with SessionLocal() as db:
+            self.assertEqual(db.scalar(select(func.count()).select_from(api.LeadNote)),0)
+            self.assertEqual(db.get(api.NextContact,row['id']).state,'pending')
+
+    def test_completion_enforces_scope_and_requires_active_plan(self):
+        row=self.create()
+        self.assertEqual(self.complete_contact(row,version=1).status_code,409)
+        path,body,_=self.schedule_contact(row)
+        self.assertEqual(self.complete_contact(row,company='video').status_code,404)
+        self.assertEqual(self.complete_contact(row,user=99).status_code,404)
+        self.call('PUT',path,{**body,'operation_id':'e'*32,'expected_version':2,'due_at':None,'action':''})
+        self.assertEqual(self.complete_contact(row,version=3).status_code,409)
+        self.call('PATCH',path.removesuffix('/next-contact'),{'expected_version':3,'status':'lost'})
+        self.assertEqual(self.complete_contact(row,version=4).status_code,409)
+
+    def test_completing_claimed_contact_blocks_ready_and_late_result(self):
+        row=self.create();path,_,_=self.schedule_contact(row)
+        with SessionLocal() as db:
+            db.get(api.NextContact,row['id']).due_at=1;db.commit()
+        claimed=self.call('POST','/next-contacts/claim').json()['items'][0]
+        self.assertEqual(self.complete_contact(row).status_code,200)
+        self.assertFalse(self.call('GET',path+'-ready?token='+claimed['token']).json()['active'])
+        result=self.call('POST',path+'-result',{'token':claimed['token'],'outcome':'sent'})
+        self.assertEqual(result.json()['state'],'completed')
+        self.assertEqual(self.call('POST','/next-contacts/claim').json()['items'],[])
+
+    def test_parallel_contact_completion_has_one_history_entry(self):
+        row=self.create();self.schedule_contact(row)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(lambda _:self.complete_contact(row),range(2)))
+        self.assertTrue(all(r.status_code in (200,409) for r in results),[r.text for r in results])
+        self.assertTrue(any(r.status_code==200 for r in results))
+        with SessionLocal() as db:
+            self.assertEqual(db.scalar(select(func.count()).select_from(api.LeadNote)),1)
+            self.assertEqual(db.get(api.Lead,row['id']).version,3)
+
     def test_crm_bot_flow_uses_real_api_and_isolated_sqlite(self):
         import asyncio,time
         from datetime import datetime,timedelta,timezone
@@ -749,6 +827,14 @@ class LeadPulseTests(unittest.TestCase):
                 await module.notify_contacts_once(bot)
                 await module.notify_contacts_once(bot)
                 self.assertEqual(len([m for m in session.calls if isinstance(m,SendMessage)])-before,1)
+                notification=[m for m in session.calls if isinstance(m,SendMessage)][-1]
+                confirmation=await feed(data=button(notification,'Связались'))
+                screen=await feed(data=button(confirmation,'Подтвердить контакт'))
+                self.assertNotIn('Следующий контакт:',screen.text)
+                self.assertEqual(self.search('',view='followup').json()['total'],0)
+                detail=self.call('GET',path).json()
+                self.assertEqual(detail['status'],'in_progress')
+                self.assertIsNone(detail['responded_at'])
                 screen=await feed(data=button(screen,'Ответили клиенту'))
                 screen=await feed(data=button(screen,'Успех'))
                 self.assertNotIn('Следующий контакт:',screen.text)
@@ -764,7 +850,7 @@ class LeadPulseTests(unittest.TestCase):
             self.assertEqual(db.get(Task,row['task_id']).status,'done')
             self.assertEqual(db.get(api.Lead,row['id']).status,'won')
             self.assertEqual(db.get(api.NextContact,row['id']).state,'cancelled')
-            self.assertEqual(db.scalar(select(func.count()).select_from(api.LeadNote)),1)
+            self.assertEqual(db.scalar(select(func.count()).select_from(api.LeadNote)),2)
 
     def test_additive_schema_upgrade_keeps_existing_lead_and_task(self):
         row=self.create()

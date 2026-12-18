@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -82,9 +83,10 @@ class NextContact(Base):
 
 
 def contact_json(row):
-    if not row or row.state == "cancelled":
+    if not row or row.state in ("cancelled", "completed"):
         return None
-    return {"due_at":row.due_at,"action":row.action,"state":row.state}
+    return {"due_at":row.due_at,"action":row.action,"state":row.state,
+            "operation_id":row.operation_id}
 
 
 def render_detail(row, db):
@@ -212,6 +214,12 @@ class ReminderResult(BaseModel):
     outcome: Literal["sent", "failed", "unknown", "cancelled"]
 
 
+class CompleteContact(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_version: int = Field(ge=1)
+    operation_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
 @router.get("/companies")
 def list_companies(user: int = Depends(actor), db: Session = Depends(get_db)):
     return {"can_create": can_create_company(user), "items": [render_company(c)
@@ -310,7 +318,7 @@ def listing(company_id: str, offset: int = 0,
         query = query.where(Lead.status.in_(("won", "lost")))
     elif view == "followup":
         query=query.join(NextContact,NextContact.lead_id==Lead.id).where(
-            NextContact.company_id==company_id,NextContact.state!="cancelled",
+            NextContact.company_id==company_id,NextContact.state.notin_(("cancelled","completed")),
             Lead.status.notin_(("won","lost")))
     needle = q.strip().casefold()
     if needle:
@@ -421,6 +429,35 @@ def set_next_contact(company_id: str, lead_id: str, payload: SetNextContact,
     db.commit()
     db.refresh(row)
     return render_detail(row,db)
+
+
+@router.post("/companies/{company_id}/leads/{lead_id}/next-contact/complete")
+def complete_contact(company_id: str, lead_id: str, payload: CompleteContact,
+                     user: int = Depends(actor), db: Session = Depends(get_db)):
+    row = lead(db, company_id, lead_id, user)
+    completion_id = uuid5(NAMESPACE_URL, f"leadpulse:contact-complete:{lead_id}:{payload.operation_id}").hex
+    if db.get(Event, completion_id):
+        return render_detail(row, db)
+    contact = db.get(NextContact, lead_id)
+    if (row.status in ("won", "lost") or not contact or
+            contact.company_id != company_id or contact.operation_id != payload.operation_id or
+            contact.state in ("cancelled", "completed")):
+        raise HTTPException(409, "Contact changed; refresh it")
+    result = db.execute(update(Lead).where(Lead.id == lead_id,
+        Lead.version == payload.expected_version).values(version=Lead.version + 1),
+        execution_options={"synchronize_session":False})
+    if not result.rowcount:
+        db.rollback()
+        raise HTTPException(409, "Card changed; refresh it")
+    planned = datetime.fromtimestamp(contact.due_at, timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M МСК")
+    contact.state = "completed"
+    db.add(LeadNote(id=uuid4().hex, lead_id=lead_id, company_id=company_id, actor_id=user,
+        text=f"Контакт выполнен. План: {planned}\n{contact.action}", at=time.time()))
+    db.add(Event(id=completion_id, lead_id=lead_id, actor_id=user,
+        action="contact_completed", at=time.time()))
+    db.commit()
+    db.refresh(row)
+    return render_detail(row, db)
 
 
 @router.put("/companies/{company_id}/leads/{lead_id}/notes/{note_id}")

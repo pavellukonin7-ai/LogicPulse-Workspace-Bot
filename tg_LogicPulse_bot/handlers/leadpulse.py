@@ -39,7 +39,8 @@ def remember_card(row,view):
     while token in EDIT_CARDS:
         token=secrets.token_hex(6)
     EDIT_CARDS[token]={"company_id":row["company_id"],"lead_id":row["id"],
-        "expected_version":row["version"],"view":view,"owner":OWNER,"at":time.monotonic()}
+        "expected_version":row["version"],"view":view,"owner":OWNER,"at":time.monotonic(),
+        "contact_operation_id":(row.get("next_contact") or {}).get("operation_id")}
     while len(EDIT_CARDS)>256:
         EDIT_CARDS.popitem(last=False)
     return token
@@ -169,11 +170,13 @@ def deadline(stamp):
 
 
 def card(row):
+    response = (f"Первый ответ отмечен: {deadline(row['responded_at'])}" if row.get("responded_at") is not None
+                else f"Первый ответ до: {deadline(row['due_at'])}")
     text = (f"<b>LeadPulse · {escape(STATUSES[row['status']])}</b>\n"
         f"Клиент: {escape(row['customer'])}\nКонтакт: {escape(row['contact'])}\n\n"
-        f"{escape(row['request'])}\n\nПервый ответ до: {deadline(row['due_at'])}\n"
+        f"{escape(row['request'])}\n\n{response}\n"
         f"Задача: <code>{escape(row['task_id'])}</code>\n"
-        f"Напоминание: {escape(REMINDERS.get(row['reminder_state'], 'нужна проверка'))}")
+        f"Напоминание о первом ответе: {escape(REMINDERS.get(row['reminder_state'], 'нужна проверка'))}")
     if "note_count" in row:
         text+=f"\nЗаметок: {row['note_count']}"
     followup=row.get("next_contact")
@@ -199,6 +202,8 @@ def card_keys(row, view="a"):
         rows.append([("Успех", action("won")), ("Неактуально", action("lost"))])
         rows.append([("Сменить статус",f"lp:e:{context}:status"),
                      ("Следующий контакт",f"lp:e:{context}:contact")])
+        if (row.get("next_contact") or {}).get("operation_id"):
+            rows.append([("Связались",f"lp:e:{context}:complete")])
     rows.append([("Заметки",f"lp:e:{context}:notes")])
     rows.append([("К обращениям", f"lp:c:{company_id}:0{suffix}")])
     return keyboard(rows)
@@ -277,6 +282,15 @@ async def edit_action(query,state,token,command):
     user=query.from_user.id
     data=edit_card(user,token)
     path=lead_path(data)
+    if command=="complete-save":
+        if not data.get("contact_operation_id"):
+            raise LeadPulseError("План контакта устарел. Откройте карточку заново.")
+        row=await request("POST",path+"/next-contact/complete",user,
+            {"expected_version":data["expected_version"],"operation_id":data["contact_operation_id"]})
+        await state.clear()
+        await query.message.answer("Контакт отмечен как выполненный и сохранён в заметках. "
+            "Текущее состояние заявки — в карточке ниже.")
+        return await query.message.answer(card(row),reply_markup=card_keys(row,data["view"]),parse_mode="HTML")
     if command.startswith("set-"):
         status=command.removeprefix("set-")
         if status not in STATUSES or status=="new":
@@ -285,6 +299,18 @@ async def edit_action(query,state,token,command):
         await state.clear()
         return await query.message.answer(card(row),reply_markup=card_keys(row,data["view"]),parse_mode="HTML")
     row=await request("GET",path,user)
+    if command=="complete":
+        contact=row.get("next_contact")
+        if (row["status"] in ("won","lost") or not contact or
+                row["version"]!=data["expected_version"] or not data.get("contact_operation_id") or
+                contact.get("operation_id")!=data["contact_operation_id"]):
+            raise LeadPulseError("План контакта изменился. Откройте карточку заново.")
+        await state.clear()
+        return await query.message.answer("<b>Отметить контакт как выполненный?</b>\n"
+            f"{deadline(contact['due_at'])}\n{escape(contact['action'])}\n\n"
+            "План останется в истории заметок. Заявка и отметка первого ответа не изменятся.",
+            parse_mode="HTML",reply_markup=keyboard([[("Подтвердить контакт",f"lp:e:{token}:complete-save")],
+                [("Отменить",f"lp:e:{token}:card")]]))
     data["expected_version"]=row["version"]
     token=remember_card(row,data["view"])
     await state.clear()
@@ -685,7 +711,7 @@ async def notify_contacts_once(bot):
                 await bot.send_message(item["chat_id"],
                     f"<b>Пора связаться с клиентом</b>\n{deadline(contact['due_at'])}\n"
                     f"{escape(contact['action'])}\n\n"+card(row),
-                    reply_markup=card_keys(row),parse_mode="HTML")
+                    reply_markup=card_keys({**row,"next_contact":contact}),parse_mode="HTML")
                 outcome="sent"
             except asyncio.CancelledError:
                 raise

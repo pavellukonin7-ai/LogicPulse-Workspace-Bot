@@ -430,7 +430,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             "customer":"<Клиент>","contact":"Test only","request":"Нужен бот",
             "status":"waiting","responded_at":None,"due_at":2000000000,
             "task_id":"test-task","reminder_state":"pending","note_count":2,
-            "next_contact":{"due_at":2000000000,"action":"Уточнить <срок>","state":"pending"},**changes}
+            "next_contact":{"due_at":2000000000,"action":"Уточнить <срок>","state":"pending",
+                            "operation_id":"c"*32},**changes}
 
     def test_followup_card_renders_context_and_safe_buttons(self):
         row=self.followup_row()
@@ -445,6 +446,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Заметки',labels)
         self.assertIn('Следующий контакт',labels)
         self.assertIn('Сменить статус',labels)
+        self.assertIn('Связались',labels)
+        self.assertIn('Напоминание о первом ответе:',text)
         for buttons in keys.inline_keyboard:
             for b in buttons:self.assertLessEqual(len(b.callback_data.encode()),64)
 
@@ -506,6 +509,52 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await self.feed(data=f'lp:e:{context}:set-won')
         await self.feed(data='lp:edit-save:'+'0'*32)
         self.assertEqual(self.api_calls,[])
+
+    async def test_complete_contact_requires_confirmation_and_preserves_search(self):
+        row=self.followup_row(version=2)
+        search=self.module.remember_search(123456789,row['company_id'],'бот')
+        context=self.module.remember_card(row,'f~'+search)
+        self.module.request=AsyncMock(side_effect=[row,{**row,'version':3,'note_count':3,'next_contact':None}])
+        await self.feed(data=f'lp:e:{context}:complete')
+        self.assertTrue(all(call.args[0]=='GET' for call in self.module.request.call_args_list))
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        self.assertIn('Отметить контакт',screen.text)
+        self.assertIn('&lt;срок&gt;',screen.text)
+        save=screen.reply_markup.inline_keyboard[0][0].callback_data
+        await self.feed(data=save)
+        request=self.module.request.await_args
+        self.assertEqual(request.args[0],'POST')
+        self.assertTrue(request.args[1].endswith('/next-contact/complete'))
+        self.assertEqual(request.args[3],{'expected_version':2,'operation_id':'c'*32})
+        screen=[c for c in self.session.calls if isinstance(c,SendMessage)][-1]
+        buttons=[b for bs in screen.reply_markup.inline_keyboard for b in bs]
+        self.assertNotIn('Связались',[b.text for b in buttons])
+        self.assertTrue(any(b.callback_data.endswith(':f~'+search) for b in buttons))
+
+    async def test_stale_contact_completion_and_other_actor_do_not_mutate(self):
+        row=self.followup_row(version=2)
+        context=self.module.remember_card(row,'a')
+        self.module.request=AsyncMock(return_value={**row,'version':3})
+        await self.feed(data=f'lp:e:{context}:complete')
+        self.assertIn('изменился',[c for c in self.session.calls if isinstance(c,SendMessage)][-1].text)
+        self.assertEqual(self.module.request.await_count,1)
+        self.module.request.reset_mock()
+        await self.feed(data=f'lp:e:{context}:complete-save',user=99)
+        await self.feed(data=f'lp:e:{context}:complete-save',group=True)
+        self.module.request.assert_not_awaited()
+
+    async def test_contact_reminder_has_completion_button_and_distinct_first_response_label(self):
+        row=self.followup_row()
+        self.module.request=AsyncMock(side_effect=[
+            {'items':[{'lead':row,'contact':row['next_contact'],'token':'b'*32,'chat_id':123456789}]},
+            {'active':True},{'state':'sent'}])
+        send=AsyncMock()
+        await self.module.notify_contacts_once(type('FakeBot',(),{'send_message':send})())
+        self.assertIn('Пора связаться',send.call_args.args[1])
+        self.assertIn('Напоминание о первом ответе:',send.call_args.args[1])
+        labels=[b.text for bs in send.call_args.kwargs['reply_markup'].inline_keyboard for b in bs]
+        self.assertIn('Связались',labels)
+        self.assertEqual(self.module.request.await_args.args[3]['outcome'],'sent')
 
     async def test_uncertain_contact_delivery_has_one_attempt_and_no_customer_send(self):
         row=self.followup_row()
